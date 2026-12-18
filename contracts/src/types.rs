@@ -19,6 +19,7 @@ pub struct EscrowRecord {
     pub profile_hash: BytesN<32>,
     pub status: EscrowStatus,
     pub unlock_timestamp: u64,
+    pub last_ledger_sequence: u32,
 }
 
 #[contracttype]
@@ -160,6 +161,9 @@ pub enum DataKey {
     // Dynamic anchor collateralisation (Issue 66)
     AnchorStake(Address),
     AnchorStakeTime(Address),
+    // Merkle-proof beneficiary whitelist (Issue 54)
+    BeneficiaryMerkleRoot,
+    CorridorMerkleRoot(Address),
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.

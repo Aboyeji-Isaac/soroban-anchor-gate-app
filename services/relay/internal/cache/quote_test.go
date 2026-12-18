@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -340,13 +341,16 @@ func TestQuoteCache_GetOrLoadSingleFlight(t *testing.T) {
 		return Quote{ID: "q-1", ExpiresAt: clock.Now().Add(time.Minute), Price: "3.00"}, nil
 	}
 
-	const workers = 8
+	const workers = 20
+	var started sync.WaitGroup
+	started.Add(workers)
 	var wg sync.WaitGroup
 	errs := make(chan error, workers)
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			started.Done()
 			quote, err := cache.GetOrLoad(ctx, "q-1", loader)
 			if err != nil {
 				errs <- err
@@ -358,9 +362,10 @@ func TestQuoteCache_GetOrLoadSingleFlight(t *testing.T) {
 		}()
 	}
 
-	// Give every waiter time to join the in-flight call before the loader is
-	// allowed to finish.
-	time.Sleep(20 * time.Millisecond)
+	// Wait until all 20 callers are running, then give them time to join the
+	// in-flight call before the loader is allowed to finish.
+	started.Wait()
+	time.Sleep(50 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	close(errs)
@@ -371,7 +376,127 @@ func TestQuoteCache_GetOrLoadSingleFlight(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if calls != 1 {
-		t.Fatalf("expected a single loader call, got %d", calls)
+		t.Fatalf("expected a single loader call for 20 concurrent callers, got %d", calls)
+	}
+}
+
+func TestQuoteCache_GetOrLoadCoalescesTwentyConcurrentMisses(t *testing.T) {
+	clock := newFakeClock()
+	cache := newTestQuoteCache(t, newRecordingStore(), clock, QuoteCacheConfig{})
+	ctx := context.Background()
+
+	release := make(chan struct{})
+	var calls int32
+	loader := func(context.Context, string) (Quote, error) {
+		atomic.AddInt32(&calls, 1)
+		<-release
+		return Quote{ID: "q-20", ExpiresAt: clock.Now().Add(time.Minute), Price: "4.20"}, nil
+	}
+
+	const workers = 20
+	results := make(chan Quote, workers)
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			quote, err := cache.GetOrLoad(ctx, "q-20", loader)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- quote
+		}()
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(results)
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent load: %v", err)
+	}
+	count := 0
+	for quote := range results {
+		count++
+		if quote.ID != "q-20" || quote.Price != "4.20" {
+			t.Fatalf("unexpected quote returned to a waiter: %+v", quote)
+		}
+	}
+	if count != workers {
+		t.Fatalf("expected %d results, got %d", workers, count)
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected 1 upstream fetch for 20 simultaneous callers, got %d", got)
+	}
+}
+
+func TestQuoteCache_GetOrLoadDifferentKeysDoNotCoalesce(t *testing.T) {
+	clock := newFakeClock()
+	cache := newTestQuoteCache(t, newRecordingStore(), clock, QuoteCacheConfig{})
+	ctx := context.Background()
+
+	var calls int32
+	loader := func(_ context.Context, id string) (Quote, error) {
+		atomic.AddInt32(&calls, 1)
+		return Quote{ID: id, ExpiresAt: clock.Now().Add(time.Minute)}, nil
+	}
+
+	var wg sync.WaitGroup
+	for _, id := range []string{"q-a", "q-b", "q-c"} {
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			if _, err := cache.GetOrLoad(ctx, id, loader); err != nil {
+				t.Errorf("load %s: %v", id, err)
+			}
+		}(id)
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("expected one loader call per distinct key, got %d", got)
+	}
+}
+
+func TestQuoteCache_GetOrLoadSharesLoaderErrorWithWaiters(t *testing.T) {
+	clock := newFakeClock()
+	cache := newTestQuoteCache(t, newRecordingStore(), clock, QuoteCacheConfig{})
+	ctx := context.Background()
+
+	release := make(chan struct{})
+	loadErr := errors.New("anchor unavailable")
+	var calls int32
+	loader := func(context.Context, string) (Quote, error) {
+		atomic.AddInt32(&calls, 1)
+		<-release
+		return Quote{}, loadErr
+	}
+
+	const workers = 20
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := cache.GetOrLoad(ctx, "q-fail", loader)
+			errs <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if !errors.Is(err, loadErr) {
+			t.Fatalf("expected shared loader error, got %v", err)
+		}
+	}
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("expected 1 upstream fetch, got %d", got)
 	}
 }
 
