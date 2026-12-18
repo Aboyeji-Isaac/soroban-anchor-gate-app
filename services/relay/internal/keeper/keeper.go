@@ -4,19 +4,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"os"
+	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
 	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
-	"log/slog"
 )
 
 // Keeper is an autonomous routine that periodically queries for expired escrows
@@ -147,25 +152,37 @@ func (k *Keeper) Cycle(ctx context.Context) error {
 }
 
 func (k *Keeper) queryExpiredEscrows(ctx context.Context) ([]EscrowState, error) {
+	return k.queryExpiredEscrowsAt(ctx, time.Now().Unix())
+}
+
+func (k *Keeper) queryExpiredEscrowsAt(_ context.Context, now int64) ([]EscrowState, error) {
+	if k.eventStore == nil {
+		return nil, errors.New("keeper event store is not configured")
+	}
+
 	var expired []EscrowState
 	allEvents := k.eventStore.ListAll()
-	now := time.Now().Unix()
+	sort.Slice(allEvents, func(i, j int) bool {
+		return allEvents[i].EventID < allEvents[j].EventID
+	})
 
 	for _, event := range allEvents {
 		if event.State != store.StateObserved {
 			continue
 		}
-		// Decode event payload to get unlock time
 		payload, err := decodeEventPayload(event.EventID)
 		if err != nil {
+			if k.logger != nil {
+				k.logger.Debug("Skipping unparseable or non-funded keeper event", "event_id", event.EventID, "reason", err)
+			}
 			continue
 		}
-		if now > payload.UnlockTime {
+		if now >= payload.UnlockTime {
 			expired = append(expired, EscrowState{
 				EventID:      event.EventID,
 				EscrowID:     payload.EscrowID,
 				ProfileHash:  payload.ProfileHashHex,
-				PayoutAmount: payload.PayoutAmount,
+				PayoutAmount: new(big.Int).Set(payload.PayoutAmount),
 				UnlockTime:   payload.UnlockTime,
 				Status:       "FUNDED",
 			})
@@ -174,10 +191,219 @@ func (k *Keeper) queryExpiredEscrows(ctx context.Context) ([]EscrowState, error)
 	return expired, nil
 }
 
+// EscrowEventMetadata holds serialized escrow fields stored in IdempotencyStore events.
+type EscrowEventMetadata struct {
+	EventID        string   `json:"event_id,omitempty"`
+	EscrowID       uint64   `json:"escrow_id"`
+	UnlockTime     int64    `json:"unlock_time"`
+	ProfileHashHex string   `json:"profile_hash_hex"`
+	PayoutAmount   *big.Int `json:"payout_amount"`
+	Status         string   `json:"status"`
+}
+
+// EncodeEventPayload validates and encodes escrow metadata into a canonical JSON event payload
+// suitable for storage in IdempotencyStore.
+func EncodeEventPayload(meta EscrowEventMetadata) (string, error) {
+	if meta.EscrowID == 0 {
+		return "", errors.New("escrow_id must be greater than zero")
+	}
+	if meta.UnlockTime <= 0 {
+		return "", errors.New("unlock_time must be a positive unix timestamp")
+	}
+	hashHex, err := normalizeProfileHashHex(meta.ProfileHashHex)
+	if err != nil {
+		return "", err
+	}
+	if meta.PayoutAmount == nil || meta.PayoutAmount.Sign() <= 0 {
+		return "", errors.New("payout_amount must be strictly positive")
+	}
+	status := strings.ToUpper(strings.TrimSpace(meta.Status))
+	if status == "" {
+		status = "FUNDED"
+	}
+
+	raw := struct {
+		EventID        string `json:"event_id,omitempty"`
+		EscrowID       uint64 `json:"escrow_id"`
+		UnlockTime     int64  `json:"unlock_time"`
+		ProfileHashHex string `json:"profile_hash_hex"`
+		PayoutAmount   string `json:"payout_amount"`
+		Status         string `json:"status"`
+	}{
+		EventID:        strings.TrimSpace(meta.EventID),
+		EscrowID:       meta.EscrowID,
+		UnlockTime:     meta.UnlockTime,
+		ProfileHashHex: hashHex,
+		PayoutAmount:   meta.PayoutAmount.String(),
+		Status:         status,
+	}
+
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return "", fmt.Errorf("marshal escrow event payload: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// StoreObservedEscrow encodes escrow metadata and stores it as an observed event in eventStore.
+func StoreObservedEscrow(eventStore store.IdempotencyStore, meta EscrowEventMetadata) (string, error) {
+	if eventStore == nil {
+		return "", errors.New("event store must not be nil")
+	}
+	payload, err := EncodeEventPayload(meta)
+	if err != nil {
+		return "", err
+	}
+	if err := eventStore.RecordObserved(payload); err != nil {
+		return "", err
+	}
+	return payload, nil
+}
+
 func decodeEventPayload(eventID string) (*eventPayloadDetails, error) {
+	trimmed := strings.TrimSpace(eventID)
+	if trimmed == "" {
+		return nil, errors.New("empty event payload")
+	}
+
+	if strings.HasPrefix(trimmed, "{") {
+		return decodeJSONEventPayload(trimmed)
+	}
+	if strings.Contains(trimmed, ":") {
+		return decodeDelimitedEventPayload(trimmed)
+	}
+	return nil, errors.New("malformed event payload: unrecognized format")
+}
+
+func decodeJSONEventPayload(raw string) (*eventPayloadDetails, error) {
+	var parsed struct {
+		EscrowID       *uint64         `json:"escrow_id"`
+		UnlockTime     *int64          `json:"unlock_time"`
+		ProfileHashHex string          `json:"profile_hash_hex"`
+		ProfileHash    string          `json:"profile_hash"`
+		PayoutAmount   json.RawMessage `json:"payout_amount"`
+		Status         string          `json:"status"`
+		EventType      string          `json:"event_type"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, fmt.Errorf("malformed json event payload: %w", err)
+	}
+
+	if !isFundedEscrowEvent(parsed.Status, parsed.EventType) {
+		return nil, fmt.Errorf("non-funded escrow event (status=%q, event_type=%q)", parsed.Status, parsed.EventType)
+	}
+	if parsed.EscrowID == nil || *parsed.EscrowID == 0 {
+		return nil, errors.New("missing or zero escrow_id")
+	}
+	if parsed.UnlockTime == nil || *parsed.UnlockTime <= 0 {
+		return nil, errors.New("missing or non-positive unlock_time")
+	}
+
+	profileHex := parsed.ProfileHashHex
+	if strings.TrimSpace(profileHex) == "" {
+		profileHex = parsed.ProfileHash
+	}
+	normalizedHash, err := normalizeProfileHashHex(profileHex)
+	if err != nil {
+		return nil, err
+	}
+
+	payoutAmount, err := parsePositiveBigIntJSON(parsed.PayoutAmount)
+	if err != nil {
+		return nil, err
+	}
+
 	return &eventPayloadDetails{
-		UnlockTime: time.Now().Unix() - 86400, // 24 hours ago as placeholder
+		UnlockTime:     *parsed.UnlockTime,
+		EscrowID:       *parsed.EscrowID,
+		ProfileHashHex: normalizedHash,
+		PayoutAmount:   payoutAmount,
 	}, nil
+}
+
+func decodeDelimitedEventPayload(raw string) (*eventPayloadDetails, error) {
+	// Supported delimited form: funded:<escrow_id>:<unlock_time>:<profile_hash_hex>:<payout_amount>[:<id>]
+	parts := strings.Split(raw, ":")
+	if len(parts) < 5 {
+		return nil, errors.New("malformed delimited event payload")
+	}
+	if !isFundedEscrowEvent(parts[0], "") {
+		return nil, fmt.Errorf("non-funded escrow event prefix %q", parts[0])
+	}
+
+	escrowID, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil || escrowID == 0 {
+		return nil, errors.New("invalid escrow_id in event payload")
+	}
+
+	unlockTime, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil || unlockTime <= 0 {
+		return nil, errors.New("invalid unlock_time in event payload")
+	}
+
+	normalizedHash, err := normalizeProfileHashHex(parts[3])
+	if err != nil {
+		return nil, err
+	}
+
+	payoutAmount, ok := new(big.Int).SetString(strings.TrimSpace(parts[4]), 10)
+	if !ok || payoutAmount.Sign() <= 0 {
+		return nil, errors.New("invalid or non-positive payout_amount in event payload")
+	}
+
+	return &eventPayloadDetails{
+		UnlockTime:     unlockTime,
+		EscrowID:       escrowID,
+		ProfileHashHex: normalizedHash,
+		PayoutAmount:   payoutAmount,
+	}, nil
+}
+
+func isFundedEscrowEvent(status, eventType string) bool {
+	s := strings.ToUpper(strings.TrimSpace(status))
+	if s != "" {
+		return s == "FUNDED"
+	}
+	t := strings.ToLower(strings.TrimSpace(eventType))
+	switch t {
+	case "funded", "created", "escrow_funded", "escrow_created":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeProfileHashHex(raw string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if len(clean) != 64 {
+		return "", fmt.Errorf("invalid profile_hash_hex length: expected 64 hex chars, got %d", len(clean))
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", fmt.Errorf("invalid profile_hash_hex: %w", err)
+	}
+	return clean, nil
+}
+
+func parsePositiveBigIntJSON(raw json.RawMessage) (*big.Int, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, errors.New("missing payout_amount")
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var strVal string
+		if err := json.Unmarshal(raw, &strVal); err != nil {
+			return nil, fmt.Errorf("invalid string payout_amount: %w", err)
+		}
+		trimmed = strings.TrimSpace(strVal)
+	}
+	if trimmed == "" {
+		return nil, errors.New("empty payout_amount")
+	}
+	amount, ok := new(big.Int).SetString(trimmed, 10)
+	if !ok || amount.Sign() <= 0 {
+		return nil, errors.New("payout_amount must be a positive integer")
+	}
+	return amount, nil
 }
 
 type eventPayloadDetails struct {
