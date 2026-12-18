@@ -145,6 +145,38 @@ export interface DisputeRecord {
 }
 
 /**
+ * Parameters for creating an escrow via `create_escrow_with_params`.
+ *
+ * Mirrors the contract's `EscrowInitParams` struct, supporting optional
+ * referral attribution, committed FX rate, HTLC hashlock, and secondary
+ * beneficiary fallback.
+ */
+export interface EscrowInitParamsInput {
+  /** Stellar account funding and owning the escrow. */
+  payer: string;
+  /** Stellar account that can receive the escrowed funds. */
+  beneficiary: string;
+  /** Token contract address used for the escrow amount. */
+  token: string;
+  /** Escrowed amount in the token's smallest unit (`i128`, must be positive). */
+  amount: bigint;
+  /** SHA-256 commitment to the beneficiary profile, 64 hexadecimal characters (`BytesN<32>`). */
+  profileHashHex: string;
+  /** Number of seconds the funds remain locked before refunds are allowed (`u64`). */
+  lockDuration: bigint;
+  /** Cancellation penalty in basis points, from `0` to `10_000` inclusive (`u32`). */
+  cancellationPenaltyBps: number;
+  /** Optional referrer Stellar address (`Option<Address>`). */
+  referrer?: string;
+  /** Optional committed exchange rate (`Option<i128>`, must be positive when set). */
+  committedRate?: bigint;
+  /** Optional HTLC SHA-256 hashlock, 64 hexadecimal characters (`Option<BytesN<32>>`). */
+  hashlockHex?: string;
+  /** Optional secondary beneficiary Stellar address (`Option<Address>`). */
+  secondaryBeneficiary?: string;
+}
+
+/**
  * Validates that a value is a plain record suitable for field access.
  *
  * @param value - Value supplied by the caller.
@@ -902,4 +934,92 @@ export function scValToDisputeRecord(scVal: xdr.ScVal): DisputeRecord {
     resolvedAt,
     resolutionNote,
   };
+}
+
+/**
+ * Encodes {@link EscrowInitParamsInput} as a canonical Soroban `EscrowInitParams` struct (`scvMap`).
+ *
+ * Optional fields (`referrer`, `committedRate`, `hashlockHex`, `secondaryBeneficiary`)
+ * are encoded as `scvVoid` (`Option::None`) when omitted.
+ *
+ * @param params - Escrow initialization parameters to validate and encode.
+ * @returns The canonical `scvMap` with lexicographically sorted symbol keys.
+ * @throws {Error} If any required or optional field is invalid or out of range.
+ */
+export function escrowInitParamsToScVal(
+  params: EscrowInitParamsInput
+): xdr.ScVal {
+  const label = "EscrowInitParamsInput";
+  assertRecord(params, label);
+  assertKnownFields(
+    params,
+    [
+      "payer",
+      "beneficiary",
+      "token",
+      "amount",
+      "profileHashHex",
+      "lockDuration",
+      "cancellationPenaltyBps",
+      "referrer",
+      "committedRate",
+      "hashlockHex",
+      "secondaryBeneficiary",
+    ],
+    label
+  );
+
+  const amountScVal = toWideIntScVal(params.amount, "i128", "amount");
+  if (params.amount <= 0n) {
+    throw new Error("amount must be greater than zero");
+  }
+
+  return structToScVal([
+    ["payer", toAddressScVal(params.payer, "payer")],
+    ["beneficiary", toAddressScVal(params.beneficiary, "beneficiary")],
+    ["token", toAddressScVal(params.token, "token")],
+    ["amount", amountScVal],
+    ["profile_hash", toBytesN32ScVal(params.profileHashHex, "profileHashHex")],
+    ["lock_duration", toWideIntScVal(params.lockDuration, "u64", "lockDuration")],
+    [
+      "cancellation_penalty_bps",
+      toU32ScVal(
+        params.cancellationPenaltyBps,
+        "cancellationPenaltyBps",
+        BPS_DENOMINATOR
+      ),
+    ],
+    [
+      "referrer",
+      optionalToScVal(params.referrer, () =>
+        toAddressScVal(params.referrer, "referrer")
+      ),
+    ],
+    [
+      "committed_rate",
+      optionalToScVal(params.committedRate, () => {
+        const rateScVal = toWideIntScVal(
+          params.committedRate,
+          "i128",
+          "committedRate"
+        );
+        if ((params.committedRate as bigint) <= 0n) {
+          throw new Error("committedRate must be greater than zero");
+        }
+        return rateScVal;
+      }),
+    ],
+    [
+      "hashlock",
+      optionalToScVal(params.hashlockHex, () =>
+        toBytesN32ScVal(params.hashlockHex, "hashlockHex")
+      ),
+    ],
+    [
+      "secondary_beneficiary",
+      optionalToScVal(params.secondaryBeneficiary, () =>
+        toAddressScVal(params.secondaryBeneficiary, "secondaryBeneficiary")
+      ),
+    ],
+  ]);
 }
