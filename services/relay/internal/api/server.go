@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -321,16 +322,89 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Parse query parameters with input validation
+	status := r.URL.Query().Get("status")
+	token := r.URL.Query().Get("token")
+	payer := r.URL.Query().Get("payer")
+	limitStr := r.URL.Query().Get("limit")
+	offsetStr := r.URL.Query().Get("offset")
+
+	var limit uint32 = 50 // default page size
+	var offset uint32 = 0
+
+	if limitStr != "" {
+		var err error
+		limit, err = parseUint32(limitStr, 50)
+		if err != nil {
+			limit = 50
+		}
+	}
+	if offsetStr != "" {
+		var err error
+		offset, err = parseUint32(offsetStr, 0)
+		if err != nil {
+			offset = 0
+		}
+	}
+
 	var events []store.EventRecord
+	var total uint32 = 0
+	var filteredState store.ProcessingState
+
+	// Convert status string to ProcessingState enum
+	if status != "" {
+		switch status {
+		case "observed":
+			filteredState = store.StateObserved
+		case "claimed":
+			filteredState = store.StateClaimed
+		case "processing":
+			filteredState = store.StateProcessing
+		case "completed":
+			filteredState = store.StateCompleted
+		case "failed":
+			filteredState = store.StateFailed
+		default:
+			// Unknown status returns 400
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(ErrorResponse{
+				Error:   "bad_request",
+				Message: fmt.Sprintf("invalid status %q, must be one of: observed, claimed, processing, completed, failed", status),
+			})
+			return
+		}
+	}
+
 	if s.relayStore != nil {
-		events = s.relayStore.ListAll()
+		var err error
+		if filteredState != "" {
+			events, total = s.relayStore.ListByStatus(filteredState, limit, offset)
+		} else if token != "" {
+			events, total = s.relayStore.ListByToken(token, limit, offset)
+		} else if payer != "" {
+			events, total = s.relayStore.ListByPayer(payer, limit, offset)
+		} else {
+			events = s.relayStore.ListAll()
+			total = uint32(len(events))
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"count":  len(events),
+	response := map[string]interface{}{
+		"count":  total,
 		"events": events,
-	})
+	}
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+// parseUint32 parses a string to uint32 with a default value.
+func parseUint32(s string, defaultVal uint32) (uint32, error) {
+	var n uint32
+	_, err := fmt.Sscanf(s, "%d", &n)
+	if err != nil {
+		return defaultVal, err
+	}
+	return n, nil
 }
 
 func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {

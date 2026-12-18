@@ -215,3 +215,171 @@ func TestAPIServer_OpenAPISpecificationEndpoint(t *testing.T) {
 		t.Fatalf("expected openapi version '3.0.3', got %v", spec["openapi"])
 	}
 }
+
+func TestAPIServer_EventsQueryWithStatusFilter(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+
+	// Record some events with different states
+	_ = st.RecordObserved("event-observed-1")
+	_ = st.MarkCompleted("event-observed-1")
+	_ = st.RecordObserved("event-observed-2")
+	_ = st.ClaimForProcessing("event-observed-2")
+	_ = st.MarkCompleted("event-observed-2")
+	_ = st.RecordObserved("event-failed-1")
+	_ = st.MarkFailed("event-failed-1", "test error")
+
+	handler := srv.Handler()
+
+	// Test 1: Filter by "failed" status
+	req := httptest.NewRequest(http.MethodGet, "/events?status=failed", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for events?status=failed, got %d", rec.Code)
+	}
+
+	var eventsPayload struct {
+		Count  int                 `json:"count"`
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&eventsPayload); err != nil {
+		t.Fatalf("failed to decode events response: %v", err)
+	}
+	if eventsPayload.Count != 1 {
+		t.Fatalf("expected 1 event with status failed, got count %d", eventsPayload.Count)
+	}
+	if len(eventsPayload.Events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(eventsPayload.Events))
+	}
+	if eventsPayload.Events[0].State != store.StateFailed {
+		t.Fatalf("expected event state Failed, got %s", eventsPayload.Events[0].State)
+	}
+
+	// Test 2: Filter by "completed" status
+	req2 := httptest.NewRequest(http.MethodGet, "/events?status=completed", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for events?status=completed, got %d", rec2.Code)
+	}
+
+	var eventsPayload2 struct {
+		Count  int                 `json:"count"`
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.NewDecoder(rec2.Body).Decode(&eventsPayload2); err != nil {
+		t.Fatalf("failed to decode events response: %v", err)
+	}
+	if eventsPayload2.Count != 2 {
+		t.Fatalf("expected 2 completed events, got count %d", eventsPayload2.Count)
+	}
+
+	// Test 3: Filter by invalid status returns 400
+	req3 := httptest.NewRequest(http.MethodGet, "/events?status=invalid", nil)
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+
+	if rec3.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for invalid status, got %d", rec3.Code)
+	}
+
+	var errorResp struct {
+		Error   string `json:"error"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(rec3.Body).Decode(&errorResp); err != nil {
+		t.Fatalf("failed to decode error response: %v", err)
+	}
+	if errorResp.Error != "bad_request" {
+		t.Fatalf("expected error 'bad_request', got %q", errorResp.Error)
+	}
+}
+
+func TestAPIServer_EventsQueryWithPagination(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+
+	// Record multiple events
+	for i := 0; i < 10; i++ {
+		_ = st.RecordObserved(fmt.Sprintf("event-pg-%d", i))
+		_ = st.MarkCompleted(fmt.Sprintf("event-pg-%d", i))
+	}
+
+	handler := srv.Handler()
+
+	// Test 1: Default pagination (limit 50, offset 0) - should return all 10 events
+	req := httptest.NewRequest(http.MethodGet, "/events", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /events, got %d", rec.Code)
+	}
+
+	var eventsPayload struct {
+		Count  int                 `json:"count"`
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&eventsPayload); err != nil {
+		t.Fatalf("failed to decode events response: %v", err)
+	}
+	if eventsPayload.Count != 10 {
+		t.Fatalf("expected 10 events, got count %d", eventsPayload.Count)
+	}
+	if len(eventsPayload.Events) != 10 {
+		t.Fatalf("expected 10 events in response, got %d", len(eventsPayload.Events))
+	}
+
+	// Test 2: Pagination with limit
+	req2 := httptest.NewRequest(http.MethodGet, "/events?limit=3", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /events?limit=3, got %d", rec2.Code)
+	}
+
+	var eventsPayload2 struct {
+		Count  int                 `json:"count"`
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.NewDecoder(rec2.Body).Decode(&eventsPayload2); err != nil {
+		t.Fatalf("failed to decode events response: %v", err)
+	}
+	if eventsPayload2.Count != 10 {
+		t.Fatalf("expected total count 10, got count %d", eventsPayload2.Count)
+	}
+	if len(eventsPayload2.Events) != 3 {
+		t.Fatalf("expected 3 events page, got %d", len(eventsPayload2.Events))
+	}
+
+	// Test 3: Pagination with offset
+	req3 := httptest.NewRequest(http.MethodGet, "/events?offset=5", nil)
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for /events?offset=5, got %d", rec3.Code)
+	}
+
+	var eventsPayload3 struct {
+		Count  int                 `json:"count"`
+		Events []store.EventRecord `json:"events"`
+	}
+	if err := json.NewDecoder(rec3.Body).Decode(&eventsPayload3); err != nil {
+		t.Fatalf("failed to decode events response: %v", err)
+	}
+	if eventsPayload3.Count != 10 {
+		t.Fatalf("expected total count 10, got count %d", eventsPayload3.Count)
+	}
+	if len(eventsPayload3.Events) != 5 {
+		t.Fatalf("expected 5 events from offset 5, got %d", len(eventsPayload3.Events))
+	}
+	// Verify the events start from index 5
+	if eventsPayload3.Events[0].EventID != "event-pg-5" {
+		t.Fatalf("expected first event event-pg-5, got %s", eventsPayload3.Events[0].EventID)
+	}
+}
