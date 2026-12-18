@@ -356,7 +356,7 @@ func NewSEP24Client(cfg SEP24Config) (*SEP24Client, error) {
 
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 20 * time.Second}
+		httpClient = NewHTTPClient(20 * time.Second)
 	}
 	pollInterval := cfg.PollInterval
 	if pollInterval <= 0 {
