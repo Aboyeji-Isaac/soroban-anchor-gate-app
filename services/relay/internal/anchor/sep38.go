@@ -313,7 +313,7 @@ func NewSEP38Client(cfg SEP38Config) (*SEP38Client, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: sep38DefaultTimeout}
+		client = NewHTTPClient(sep38DefaultTimeout)
 	}
 	now := cfg.Clock
 	if now == nil {

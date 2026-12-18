@@ -40,7 +40,7 @@ type AnchorTOML struct {
 // FetchAnchorTOML fetches and parses an anchor's stellar.toml file from /.well-known/stellar.toml.
 func FetchAnchorTOML(ctx context.Context, httpClient *http.Client, domainOrURL string) (*AnchorTOML, error) {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = NewHTTPClient(DefaultHTTPTimeout)
 	}
 
 	targetURL := domainOrURL
@@ -131,7 +131,7 @@ func NewSEP10Client(
 	httpClient *http.Client,
 ) *SEP10Client {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = NewHTTPClient(DefaultHTTPTimeout)
 	}
 	return &SEP10Client{
 		authEndpoint:     authEndpoint,

@@ -37,6 +37,8 @@ type Keeper struct {
 	metrics                *telemetry.Metrics
 	tracer                 trace.Tracer
 	shutdown               chan struct{}
+	now                    func() time.Time
+	decodePayload          func(eventID string) (*eventPayloadDetails, error)
 }
 
 // Signer defines the interface for signing Soroban transactions.
@@ -70,6 +72,8 @@ func NewKeeper(rpcURL, contractID string, eventStore store.IdempotencyStore, sig
 		logger:                 slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		metrics:                telemetry.NewMetrics(),
 		tracer:                 otel.Tracer("soroban-anchor-gate/keeper"),
+		now:                    time.Now,
+		decodePayload:          decodeEventPayload,
 	}
 
 	for _, opt := range options {
@@ -162,15 +166,22 @@ func (k *Keeper) queryExpiredEscrowsAt(_ context.Context, now int64) ([]EscrowSt
 
 	var expired []EscrowState
 	allEvents := k.eventStore.ListAll()
-	sort.Slice(allEvents, func(i, j int) bool {
-		return allEvents[i].EventID < allEvents[j].EventID
-	})
+	nowFn := k.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	decodeFn := k.decodePayload
+	if decodeFn == nil {
+		decodeFn = decodeEventPayload
+	}
+	now := nowFn().Unix()
 
 	for _, event := range allEvents {
 		if event.State != store.StateObserved {
 			continue
 		}
-		payload, err := decodeEventPayload(event.EventID)
+		// Decode event payload to get unlock time
+		payload, err := decodeFn(event.EventID)
 		if err != nil {
 			if k.logger != nil {
 				k.logger.Debug("Skipping unparseable or non-funded keeper event", "event_id", event.EventID, "reason", err)

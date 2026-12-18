@@ -4046,3 +4046,2059 @@ fn test_anchor_stake_cross_token_drain_and_slash_guards_blocked() {
     assert_eq!(returned, 2_000);
     assert_eq!(fake_token.balance(&anchor), 5_000);
 }
+
+// ── Issue #54: Merkle-proof membership for restricted beneficiary whitelists ──
+
+/// Off-chain SHA-256 sorted-pair helper mirroring the contract's internal hashing rule.
+fn test_hash_merkle_pair(env: &Env, a: &BytesN<32>, b: &BytesN<32>) -> BytesN<32> {
+    let a_arr = a.to_array();
+    let b_arr = b.to_array();
+    let mut combined = [0u8; 64];
+    if a_arr <= b_arr {
+        combined[..32].copy_from_slice(&a_arr);
+        combined[32..].copy_from_slice(&b_arr);
+    } else {
+        combined[..32].copy_from_slice(&b_arr);
+        combined[32..].copy_from_slice(&a_arr);
+    }
+    env.crypto()
+        .sha256(&Bytes::from_array(env, &combined))
+        .into()
+}
+
+/// Builds a binary SHA-256 sorted-pair Merkle tree from `leaves` (promoting a lone
+/// trailing node at odd levels) and returns `(root, proof)` for `leaf_index`.
+fn build_merkle_tree_and_proof(
+    env: &Env,
+    leaves: &[BytesN<32>],
+    leaf_index: usize,
+) -> (BytesN<32>, Vec<BytesN<32>>) {
+    assert!(!leaves.is_empty(), "Merkle tree requires at least one leaf");
+    assert!(leaf_index < leaves.len(), "leaf_index out of bounds");
+
+    let mut level: std::vec::Vec<BytesN<32>> = leaves.to_vec();
+    let mut idx = leaf_index;
+    let mut proof: Vec<BytesN<32>> = Vec::new(env);
+
+    while level.len() > 1 {
+        let mut next_level: std::vec::Vec<BytesN<32>> = std::vec::Vec::new();
+        let mut i = 0;
+        while i < level.len() {
+            if i + 1 < level.len() {
+                if i == idx {
+                    proof.push_back(level[i + 1].clone());
+                } else if i + 1 == idx {
+                    proof.push_back(level[i].clone());
+                }
+                next_level.push(test_hash_merkle_pair(env, &level[i], &level[i + 1]));
+                i += 2;
+            } else {
+                // Odd trailing node promoted directly to the next level.
+                next_level.push(level[i].clone());
+                i += 1;
+            }
+        }
+        idx /= 2;
+        level = next_level;
+    }
+
+    (level[0].clone(), proof)
+}
+
+#[test]
+fn test_merkle_proof_deterministic_sha256_test_vectors() {
+    let env = Env::default();
+    let (client, _, _, _, _, _, _, _, _) = setup_test_env(&env, 0);
+
+    // Independently computed SHA-256 test vectors for:
+    //   L0 = sha256("beneficiary:alice")
+    //   L1 = sha256("beneficiary:bob")
+    //   L2 = sha256("beneficiary:carol")
+    //   L3 = sha256("beneficiary:dave")
+    //   H01 = sha256(min(L0, L1) || max(L0, L1))
+    //   H23 = sha256(min(L2, L3) || max(L2, L3))
+    //   ROOT = sha256(min(H01, H23) || max(H01, H23))  (note H23 < H01)
+    let expected_l0 = BytesN::from_array(
+        &env,
+        &[
+            0x77, 0x9b, 0x42, 0xf7, 0x5a, 0x14, 0x7d, 0x8b, 0x9b, 0xef, 0x20, 0xdb, 0xce, 0xcd,
+            0x5f, 0x93, 0x47, 0x6b, 0xda, 0xda, 0x9d, 0x93, 0xfc, 0x84, 0xb3, 0x70, 0x92, 0x8b,
+            0xf7, 0xf5, 0x7c, 0xc7,
+        ],
+    );
+    let expected_l1 = BytesN::from_array(
+        &env,
+        &[
+            0x7e, 0xeb, 0x28, 0x84, 0x8e, 0x54, 0xdc, 0xe7, 0x16, 0xda, 0xe7, 0xd3, 0x04, 0x60,
+            0x93, 0x65, 0xe6, 0x7c, 0x3a, 0x61, 0x69, 0x3a, 0xfa, 0xb8, 0x27, 0x80, 0xab, 0x52,
+            0x3d, 0x9f, 0x68, 0x35,
+        ],
+    );
+    let expected_l2 = BytesN::from_array(
+        &env,
+        &[
+            0x06, 0x21, 0x5c, 0xf9, 0x32, 0x80, 0xaa, 0x8e, 0x0a, 0xa0, 0x1d, 0x07, 0x10, 0xf4,
+            0x16, 0x6f, 0x98, 0x62, 0x6e, 0xcf, 0x1e, 0xb8, 0x4c, 0xd7, 0x0d, 0x76, 0xe0, 0x0d,
+            0x3d, 0x03, 0x8b, 0x2e,
+        ],
+    );
+    let expected_l3 = BytesN::from_array(
+        &env,
+        &[
+            0x8e, 0x7d, 0xe2, 0x07, 0x32, 0x64, 0x32, 0xc1, 0x56, 0x1a, 0x60, 0x99, 0x5a, 0x2d,
+            0x85, 0x59, 0x07, 0x4f, 0xc3, 0xad, 0xe2, 0xd4, 0xad, 0xd2, 0x1d, 0x9a, 0x76, 0xc0,
+            0x39, 0xe4, 0x51, 0xcc,
+        ],
+    );
+    let expected_h01 = BytesN::from_array(
+        &env,
+        &[
+            0xf8, 0x7b, 0x22, 0x3f, 0x59, 0x52, 0x6d, 0x83, 0x0c, 0x44, 0xe6, 0x4f, 0x04, 0x61,
+            0x1e, 0x29, 0x9e, 0x51, 0x68, 0x7f, 0x80, 0x33, 0x4d, 0x04, 0x30, 0x46, 0x92, 0xf6,
+            0x83, 0x93, 0xee, 0x7c,
+        ],
+    );
+    let expected_h23 = BytesN::from_array(
+        &env,
+        &[
+            0x87, 0x07, 0x00, 0xd8, 0x97, 0x89, 0xd2, 0xa6, 0x3b, 0x67, 0xf3, 0xb6, 0xf0, 0xe0,
+            0x57, 0x33, 0x02, 0xbd, 0xe7, 0xbb, 0x15, 0x58, 0x50, 0x84, 0x58, 0xf3, 0x6f, 0x59,
+            0x39, 0x26, 0x1c, 0x4c,
+        ],
+    );
+    let expected_root = BytesN::from_array(
+        &env,
+        &[
+            0x93, 0x86, 0xb2, 0x5c, 0x97, 0x83, 0x8b, 0xab, 0x65, 0x0b, 0x50, 0x07, 0x7a, 0xb5,
+            0x2f, 0x2f, 0xaa, 0x58, 0x40, 0xda, 0x37, 0x48, 0xc9, 0x4c, 0xd6, 0xd1, 0xbe, 0xed,
+            0xfc, 0x3b, 0xad, 0x31,
+        ],
+    );
+    let expected_root3 = BytesN::from_array(
+        &env,
+        &[
+            0xd6, 0x3f, 0x22, 0x65, 0x79, 0x0b, 0x92, 0x3b, 0x71, 0x88, 0x6a, 0x42, 0xef, 0x65,
+            0xd9, 0xde, 0x34, 0xcd, 0x68, 0xd1, 0x8e, 0xb1, 0x7f, 0x45, 0xe3, 0xb3, 0xef, 0xda,
+            0x24, 0x32, 0x56, 0xe4,
+        ],
+    );
+
+    // Confirm raw SHA-256 leaf generation matches the external test vectors.
+    let l0: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:alice"))
+        .into();
+    let l1: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:bob"))
+        .into();
+    let l2: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:carol"))
+        .into();
+    let l3: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:dave"))
+        .into();
+    assert_eq!(l0, expected_l0);
+    assert_eq!(l1, expected_l1);
+    assert_eq!(l2, expected_l2);
+    assert_eq!(l3, expected_l3);
+
+    // Verify 4-leaf balanced tree root and every leaf's proof.
+    let leaves4 = [l0.clone(), l1.clone(), l2.clone(), l3.clone()];
+    for (i, leaf) in leaves4.iter().enumerate() {
+        let (root, proof) = build_merkle_tree_and_proof(&env, &leaves4, i);
+        assert_eq!(root, expected_root);
+        assert!(client.verify_merkle_proof(leaf, &proof, &expected_root));
+    }
+
+    // Verify explicit hardcoded sibling proofs directly against the contract.
+    assert!(client.verify_merkle_proof(
+        &expected_l0,
+        &vec![&env, expected_l1.clone(), expected_h23.clone()],
+        &expected_root,
+    ));
+    assert!(client.verify_merkle_proof(
+        &expected_l3,
+        &vec![&env, expected_l2.clone(), expected_h01.clone()],
+        &expected_root,
+    ));
+
+    // Verify 3-leaf odd tree vector (L2 promoted without sibling at level 0).
+    let leaves3 = [l0.clone(), l1.clone(), l2.clone()];
+    for (i, leaf) in leaves3.iter().enumerate() {
+        let (root3, proof3) = build_merkle_tree_and_proof(&env, &leaves3, i);
+        assert_eq!(root3, expected_root3);
+        assert!(client.verify_merkle_proof(leaf, &proof3, &expected_root3));
+    }
+    assert!(client.verify_merkle_proof(&expected_l2, &vec![&env, expected_h01], &expected_root3,));
+}
+
+#[test]
+fn test_verify_merkle_proof_edge_cases_and_tampering() {
+    let env = Env::default();
+    let (client, _, _, _, _, _, _, _, _) = setup_test_env(&env, 0);
+
+    // Single-leaf tree: root == leaf with empty proof.
+    let single_leaf = BytesN::from_array(&env, &[0x42u8; 32]);
+    let other_leaf = BytesN::from_array(&env, &[0x43u8; 32]);
+    let empty_proof: Vec<BytesN<32>> = Vec::new(&env);
+    assert!(client.verify_merkle_proof(&single_leaf, &empty_proof, &single_leaf));
+    assert!(!client.verify_merkle_proof(&other_leaf, &empty_proof, &single_leaf));
+
+    // Odd & even tree sizes: 2, 3, 5, 7, 8 leaves.
+    for size in [2usize, 3, 5, 7, 8] {
+        let mut leaves = std::vec::Vec::new();
+        for i in 0..size {
+            let mut seed = [0u8; 32];
+            seed[0] = size as u8;
+            seed[31] = i as u8;
+            leaves.push(env.crypto().sha256(&Bytes::from_array(&env, &seed)).into());
+        }
+        for (i, leaf) in leaves.iter().enumerate() {
+            let (root, proof) = build_merkle_tree_and_proof(&env, &leaves, i);
+            assert!(client.verify_merkle_proof(leaf, &proof, &root));
+        }
+    }
+
+    // Build an 8-leaf tree to test tampering scenarios.
+    let leaves: std::vec::Vec<BytesN<32>> = (0u8..8)
+        .map(|i| {
+            env.crypto()
+                .sha256(&Bytes::from_array(&env, &[i; 32]))
+                .into()
+        })
+        .collect();
+    let (root, valid_proof) = build_merkle_tree_and_proof(&env, &leaves, 2);
+    assert!(client.verify_merkle_proof(&leaves[2], &valid_proof, &root));
+
+    // 1. Wrong leaf with valid proof.
+    assert!(!client.verify_merkle_proof(&leaves[3], &valid_proof, &root));
+
+    // 2. Single-bit flip in leaf.
+    let mut bad_leaf_arr = leaves[2].to_array();
+    bad_leaf_arr[0] ^= 0x01;
+    assert!(!client.verify_merkle_proof(
+        &BytesN::from_array(&env, &bad_leaf_arr),
+        &valid_proof,
+        &root
+    ));
+
+    // 3. Single-bit flip in proof sibling.
+    let mut bad_sibling_arr = valid_proof.get(0).unwrap().to_array();
+    bad_sibling_arr[15] ^= 0x80;
+    let mut tampered_proof = valid_proof.clone();
+    tampered_proof.set(0, BytesN::from_array(&env, &bad_sibling_arr));
+    assert!(!client.verify_merkle_proof(&leaves[2], &tampered_proof, &root));
+
+    // 4. Single-bit flip in root.
+    let mut bad_root_arr = root.to_array();
+    bad_root_arr[31] ^= 0x01;
+    assert!(!client.verify_merkle_proof(
+        &leaves[2],
+        &valid_proof,
+        &BytesN::from_array(&env, &bad_root_arr)
+    ));
+
+    // 5. Reversed proof order fails for multi-level trees.
+    let reversed_proof = vec![
+        &env,
+        valid_proof.get(2).unwrap(),
+        valid_proof.get(1).unwrap(),
+        valid_proof.get(0).unwrap(),
+    ];
+    assert!(!client.verify_merkle_proof(&leaves[2], &reversed_proof, &root));
+
+    // 6. Truncated proof fails.
+    let truncated_proof = vec![
+        &env,
+        valid_proof.get(0).unwrap(),
+        valid_proof.get(1).unwrap(),
+    ];
+    assert!(!client.verify_merkle_proof(&leaves[2], &truncated_proof, &root));
+
+    // 7. Extra trailing sibling fails.
+    let mut extended_proof = valid_proof.clone();
+    extended_proof.push_back(BytesN::from_array(&env, &[0xaa; 32]));
+    assert!(!client.verify_merkle_proof(&leaves[2], &extended_proof, &root));
+
+    // 8. Proof at exact MAX_MERKLE_PROOF_DEPTH (32) succeeds when matching root,
+    //    while MAX_MERKLE_PROOF_DEPTH + 1 (33) is rejected.
+    let depth_leaf = BytesN::from_array(&env, &[0x11u8; 32]);
+    let mut max_proof: Vec<BytesN<32>> = Vec::new(&env);
+    let mut computed = depth_leaf.clone();
+    for step in 0..MAX_MERKLE_PROOF_DEPTH {
+        let sibling = BytesN::from_array(&env, &[step as u8; 32]);
+        computed = test_hash_merkle_pair(&env, &computed, &sibling);
+        max_proof.push_back(sibling);
+    }
+    assert!(client.verify_merkle_proof(&depth_leaf, &max_proof, &computed));
+
+    let extra_sibling = BytesN::from_array(&env, &[0xffu8; 32]);
+    let too_deep_root = test_hash_merkle_pair(&env, &computed, &extra_sibling);
+    let mut too_deep_proof = max_proof.clone();
+    too_deep_proof.push_back(extra_sibling);
+    assert!(!client.verify_merkle_proof(&depth_leaf, &too_deep_proof, &too_deep_root));
+}
+
+#[test]
+fn test_merkle_root_storage_and_admin_authorization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, _, _, _, token_client, _) = setup_test_env(&env, 0);
+    let rogue = Address::generate(&env);
+    let admin2 = Address::generate(&env);
+    let root_a = BytesN::from_array(&env, &[0xau8; 32]);
+    let root_b = BytesN::from_array(&env, &[0xbu8; 32]);
+
+    // Pre-init calls rejected.
+    assert_eq!(
+        client.try_set_merkle_root(&admin, &root_a),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_clear_merkle_root(&admin),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_set_corridor_merkle_root(&admin, &token_client.address, &root_a),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_clear_corridor_merkle_root(&admin, &token_client.address),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &100);
+    client.add_admin(&admin, &admin2);
+
+    // Defaults: no root set and corridor unrestricted.
+    assert_eq!(client.get_merkle_root(), None);
+    assert_eq!(client.get_corridor_merkle_root(&token_client.address), None);
+    assert!(!client.is_corridor_restricted(&token_client.address));
+
+    // Non-admin cannot set or clear roots.
+    assert_eq!(
+        client.try_set_merkle_root(&rogue, &root_a),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_merkle_root(&rogue),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_corridor_merkle_root(&rogue, &token_client.address, &root_a),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_corridor_merkle_root(&rogue, &token_client.address),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Primary admin sets global root; verify instance storage entry.
+    client.set_merkle_root(&admin, &root_a);
+    assert_eq!(client.get_merkle_root(), Some(root_a.clone()));
+    assert!(client.is_corridor_restricted(&token_client.address));
+    env.as_contract(&contract_id, || {
+        let stored: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::BeneficiaryMerkleRoot);
+        assert_eq!(stored, Some(root_a.clone()));
+    });
+
+    // Secondary admin sets corridor root; verify instance storage entry.
+    client.set_corridor_merkle_root(&admin2, &token_client.address, &root_b);
+    assert_eq!(
+        client.get_corridor_merkle_root(&token_client.address),
+        Some(root_b.clone())
+    );
+    env.as_contract(&contract_id, || {
+        let stored: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CorridorMerkleRoot(token_client.address.clone()));
+        assert_eq!(stored, Some(root_b.clone()));
+    });
+
+    // Clear both roots and verify state returns to unrestricted.
+    client.clear_corridor_merkle_root(&admin, &token_client.address);
+    assert_eq!(client.get_corridor_merkle_root(&token_client.address), None);
+    assert!(client.is_corridor_restricted(&token_client.address)); // global still set
+
+    client.clear_merkle_root(&admin2);
+    assert_eq!(client.get_merkle_root(), None);
+    assert!(!client.is_corridor_restricted(&token_client.address));
+}
+
+#[test]
+fn test_create_escrow_restricted_corridor_merkle_enforcement() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_a, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &100);
+
+    // Second unrestricted token corridor.
+    let token_b_admin = Address::generate(&env);
+    let token_b_contract = env.register_stellar_asset_contract_v2(token_b_admin);
+    let token_b = TokenClient::new(&env, &token_b_contract.address());
+    StellarAssetClient::new(&env, &token_b_contract.address()).mint(&payer, &50_000);
+
+    // Generate 4 whitelisted beneficiaries and 1 non-whitelisted beneficiary.
+    let b0 = Address::generate(&env);
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    let leaves = [
+        client.compute_beneficiary_leaf(&b0),
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (corridor_root, proof_b0) = build_merkle_tree_and_proof(&env, &leaves, 0);
+    let (_, proof_b1) = build_merkle_tree_and_proof(&env, &leaves, 1);
+    let (_, proof_b2) = build_merkle_tree_and_proof(&env, &leaves, 2);
+    let (_, proof_b3) = build_merkle_tree_and_proof(&env, &leaves, 3);
+
+    // Restrict token_a corridor while keeping token_b unrestricted.
+    client.set_corridor_merkle_root(&admin, &token_a.address, &corridor_root);
+    assert!(client.is_corridor_restricted(&token_a.address));
+    assert!(!client.is_corridor_restricted(&token_b.address));
+
+    let profile = BytesN::from_array(&env, &[0x54; 32]);
+
+    // Legacy create_escrow without proof MUST fail on restricted corridor without side effects.
+    assert_eq!(
+        client.try_create_escrow(&payer, &b0, &token_a.address, &1_000, &profile, &600),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_counter(), 0);
+    assert_eq!(token_a.balance(&payer), 50_000);
+    assert_eq!(token_a.balance(&contract_id), 0);
+    assert_eq!(client.get_token_hourly_volume(&token_a.address), 0);
+
+    // create_escrow_with_params without proof MUST also fail on restricted corridor.
+    let params = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: b0.clone(),
+        token: token_a.address.clone(),
+        amount: 1_000,
+        profile_hash: profile.clone(),
+        lock_duration: 600,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    };
+    assert_eq!(
+        client.try_create_escrow_with_params(&params),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Unrestricted corridor token_b still allows legacy create_escrow for any beneficiary.
+    let unrestricted_id =
+        client.create_escrow(&payer, &outsider, &token_b.address, &1_000, &profile, &600);
+    assert_eq!(unrestricted_id, 1);
+
+    // Non-whitelisted outsider rejected even when presenting a valid proof for b0.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &outsider,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &proof_b0,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Whitelisted b0 rejected when presenting b1's proof or an empty proof.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b0,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &proof_b1,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b0,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &Vec::new(&env),
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // View helper accurately reflects membership.
+    assert!(client.verify_beneficiary_membership(&token_a.address, &b0, &proof_b0));
+    assert!(!client.verify_beneficiary_membership(&token_a.address, &outsider, &proof_b0));
+    assert!(client.verify_beneficiary_membership(&token_b.address, &outsider, &Vec::new(&env)));
+
+    // All 4 whitelisted beneficiaries succeed with their matching Merkle proofs.
+    for (beneficiary, proof) in [
+        (&b0, &proof_b0),
+        (&b1, &proof_b1),
+        (&b2, &proof_b2),
+        (&b3, &proof_b3),
+    ] {
+        let escrow_id = client.create_escrow_with_proof(
+            &payer,
+            beneficiary,
+            &token_a.address,
+            &2_000,
+            &profile,
+            &600,
+            proof,
+        );
+        let record = client.get_escrow(&escrow_id);
+        assert_eq!(record.beneficiary, *beneficiary);
+        assert_eq!(record.amount, 2_000);
+        assert_eq!(record.status, EscrowStatus::Funded);
+    }
+    assert_eq!(token_a.balance(&contract_id), 8_000);
+
+    // Clearing the corridor root lifts the restriction for legacy create_escrow.
+    client.clear_corridor_merkle_root(&admin, &token_a.address);
+    let post_clear_id =
+        client.create_escrow(&payer, &outsider, &token_a.address, &1_000, &profile, &600);
+    assert_eq!(post_clear_id, 6);
+}
+
+#[test]
+fn test_global_merkle_root_and_corridor_override() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, token_a, _) = setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &0);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b_contract = env.register_stellar_asset_contract_v2(token_b_admin);
+    let token_b = TokenClient::new(&env, &token_b_contract.address());
+    StellarAssetClient::new(&env, &token_b_contract.address()).mint(&payer, &50_000);
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let b4 = Address::generate(&env);
+
+    let global_leaves = [
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+    ];
+    let (global_root, global_proof_b1) = build_merkle_tree_and_proof(&env, &global_leaves, 0);
+
+    let corridor_leaves = [
+        client.compute_beneficiary_leaf(&b3),
+        client.compute_beneficiary_leaf(&b4),
+    ];
+    let (corridor_root, corridor_proof_b3) = build_merkle_tree_and_proof(&env, &corridor_leaves, 0);
+
+    let profile = BytesN::from_array(&env, &[0x77; 32]);
+
+    // Global root applies across both corridors.
+    client.set_merkle_root(&admin, &global_root);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Corridor-specific root on token_b overrides global root for token_b only.
+    client.set_corridor_merkle_root(&admin, &token_b.address, &corridor_root);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        )
+        .is_ok());
+    // Global member b1 is no longer valid on token_b while corridor override is active.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // token_a still uses the global root.
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+
+    // Clearing corridor override restores fallback to the global root on token_b.
+    client.clear_corridor_merkle_root(&admin, &token_b.address);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+#[test]
+fn test_release_to_anchor_with_proof_and_root_rotation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, anchor, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let profile = BytesN::from_array(&env, &[0x88; 32]);
+
+    // Root v1 includes [b1, b2, b3].
+    let leaves_v1 = [
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (root_v1, proof_v1_b1) = build_merkle_tree_and_proof(&env, &leaves_v1, 0);
+    let (_, proof_v1_b2) = build_merkle_tree_and_proof(&env, &leaves_v1, 1);
+
+    client.set_corridor_merkle_root(&admin, &token_client.address, &root_v1);
+
+    // Escrow 1: created & released under Root v1.
+    let escrow_1 = client.create_escrow_with_proof(
+        &payer,
+        &b1,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+        &proof_v1_b1,
+    );
+    client.release_to_anchor_with_proof(&escrow_1, &payer, &anchor, &proof_v1_b1);
+    assert_eq!(client.get_escrow(&escrow_1).status, EscrowStatus::Disbursed);
+    assert_eq!(token_client.balance(&anchor), 9_800);
+    assert_eq!(token_client.balance(&treasury), 200);
+
+    // Escrow 2 (b1) and Escrow 3 (b2) created under Root v1.
+    let escrow_2 = client.create_escrow_with_proof(
+        &payer,
+        &b1,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+        &proof_v1_b1,
+    );
+    let escrow_3 = client.create_escrow_with_proof(
+        &payer,
+        &b2,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+        &proof_v1_b2,
+    );
+
+    // Admin rotates corridor root to Root v2 = [b2, b3] (revoking b1).
+    let leaves_v2 = [
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (root_v2, proof_v2_b2) = build_merkle_tree_and_proof(&env, &leaves_v2, 0);
+    client.set_corridor_merkle_root(&admin, &token_client.address, &root_v2);
+
+    // Release with revoked beneficiary b1's stale proof fails; escrow stays Funded.
+    assert_eq!(
+        client.try_release_to_anchor_with_proof(&escrow_2, &payer, &anchor, &proof_v1_b1),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_escrow(&escrow_2).status, EscrowStatus::Funded);
+
+    // Non-existent escrow returns EscrowNotFound.
+    assert_eq!(
+        client.try_release_to_anchor_with_proof(&999, &payer, &anchor, &proof_v2_b2),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+
+    // Release for still-whitelisted b2 succeeds with updated Root v2 proof.
+    client.release_to_anchor_with_proof(&escrow_3, &payer, &anchor, &proof_v2_b2);
+    assert_eq!(client.get_escrow(&escrow_3).status, EscrowStatus::Disbursed);
+    assert_eq!(token_client.balance(&anchor), 9_800 + 4_900);
+    assert_eq!(token_client.balance(&treasury), 200 + 100);
+}
+
+// ── Issue #50: Batch escrow creation and settlement ──────────────────────────
+
+fn make_batch_init_param(
+    env: &Env,
+    payer: &Address,
+    beneficiary: &Address,
+    token: &Address,
+    amount: i128,
+    seed: u8,
+) -> EscrowInitParams {
+    EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token.clone(),
+        amount,
+        profile_hash: BytesN::from_array(env, &[seed; 32]),
+        lock_duration: 3_600,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    }
+}
+
+#[test]
+fn test_batch_create_escrows_single_cumulative_transfer_and_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &100);
+
+    let referrer = Address::generate(&env);
+    let fallback = Address::generate(&env);
+    let hashlock = BytesN::from_array(&env, &[0x55; 32]);
+
+    let mut items: Vec<EscrowInitParams> = Vec::new(&env);
+    let mut beneficiaries = std::vec::Vec::new();
+    let amounts = [1_000i128, 2_000, 3_000, 4_000, 5_000];
+    for (idx, &amt) in amounts.iter().enumerate() {
+        let ben = Address::generate(&env);
+        let mut p = make_batch_init_param(
+            &env,
+            &payer,
+            &ben,
+            &token_client.address,
+            amt,
+            (idx + 1) as u8,
+        );
+        if idx == 0 {
+            p.cancellation_penalty_bps = 500;
+            p.referrer = Some(referrer.clone());
+        }
+        if idx == 1 {
+            p.hashlock = Some(hashlock.clone());
+            p.secondary_beneficiary = Some(fallback.clone());
+        }
+        beneficiaries.push(ben);
+        items.push_back(p);
+    }
+
+    let ids = client.batch_create_escrows(&items);
+
+    // Capture events immediately after the invocation before read-only calls reset them.
+    // Verify ONLY ONE SAC transfer event occurred for the cumulative sum (15_000).
+    let transfer_events = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(addr, topics, _)| {
+            *addr == token_client.address
+                && topics
+                    .get(0)
+                    .and_then(|t| Symbol::try_from_val(&env, &t).ok())
+                    == Some(symbol_short!("transfer"))
+        })
+        .count();
+    assert_eq!(
+        transfer_events, 1,
+        "expected a single cumulative token transfer for single-payer single-token batch"
+    );
+
+    assert_eq!(ids.len(), 5);
+    for i in 0..5u32 {
+        let escrow_id = ids.get(i).unwrap();
+        assert_eq!(escrow_id, u64::from(i + 1));
+        let rec = client.get_escrow(&escrow_id);
+        assert_eq!(rec.payer, payer);
+        assert_eq!(rec.beneficiary, beneficiaries[i as usize]);
+        assert_eq!(rec.amount, amounts[i as usize]);
+        assert_eq!(rec.status, EscrowStatus::Funded);
+    }
+
+    // Optional terms persisted properly.
+    assert_eq!(client.get_hashlock(&2), hashlock);
+    assert_eq!(client.get_secondary_beneficiary(&2), fallback);
+    assert_eq!(client.get_counter(), 5);
+    assert_eq!(token_client.balance(&payer), 85_000);
+    assert_eq!(token_client.balance(&contract_id), 15_000);
+    assert_eq!(
+        client.get_token_hourly_volume(&token_client.address),
+        15_000
+    );
+}
+
+#[test]
+fn test_batch_create_escrows_multi_token_and_multi_payer_aggregation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer1, _, _, token_a, token_a_admin) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &0);
+
+    let payer2 = Address::generate(&env);
+    token_a_admin.mint(&payer2, &20_000);
+
+    let token_b_admin_addr = Address::generate(&env);
+    let token_b_contract = env.register_stellar_asset_contract_v2(token_b_admin_addr);
+    let token_b = TokenClient::new(&env, &token_b_contract.address());
+    StellarAssetClient::new(&env, &token_b_contract.address()).mint(&payer1, &30_000);
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let b4 = Address::generate(&env);
+    let b5 = Address::generate(&env);
+
+    // 3 unique (payer, token) pairs across 5 escrows:
+    //   (payer1, token_a): 1_000 + 2_000 = 3_000
+    //   (payer1, token_b): 4_000 + 6_000 = 10_000
+    //   (payer2, token_a): 5_000
+    let items = vec![
+        &env,
+        make_batch_init_param(&env, &payer1, &b1, &token_a.address, 1_000, 1),
+        make_batch_init_param(&env, &payer1, &b2, &token_b.address, 4_000, 2),
+        make_batch_init_param(&env, &payer1, &b3, &token_a.address, 2_000, 3),
+        make_batch_init_param(&env, &payer2, &b4, &token_a.address, 5_000, 4),
+        make_batch_init_param(&env, &payer1, &b5, &token_b.address, 6_000, 5),
+    ];
+
+    let ids = client.batch_create_escrows(&items);
+
+    // Exactly 3 aggregated SAC transfers across both tokens (not 5).
+    let transfer_events = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(addr, topics, _)| {
+            (*addr == token_a.address || *addr == token_b.address)
+                && topics
+                    .get(0)
+                    .and_then(|t| Symbol::try_from_val(&env, &t).ok())
+                    == Some(symbol_short!("transfer"))
+        })
+        .count();
+    assert_eq!(transfer_events, 3);
+
+    assert_eq!(ids.len(), 5);
+    assert_eq!(token_a.balance(&payer1), 47_000);
+    assert_eq!(token_a.balance(&payer2), 15_000);
+    assert_eq!(token_a.balance(&contract_id), 8_000);
+    assert_eq!(token_b.balance(&payer1), 20_000);
+    assert_eq!(token_b.balance(&contract_id), 10_000);
+}
+
+#[test]
+fn test_batch_create_escrows_validation_boundaries_and_atomicity() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 100_000);
+
+    let single = vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_000, 1),
+    ];
+
+    // 1. Uninitialized contract rejected.
+    assert_eq!(
+        client.try_batch_create_escrows(&single),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &100);
+
+    // 2. Empty batch rejected.
+    assert_eq!(
+        client.try_batch_create_escrows(&Vec::new(&env)),
+        Err(Ok(EscrowError::EmptyDisbursement))
+    );
+
+    // 3. Exceeding MAX_BATCH_SIZE rejected.
+    let mut oversized: Vec<EscrowInitParams> = Vec::new(&env);
+    for i in 0..=MAX_BATCH_SIZE {
+        oversized.push_back(make_batch_init_param(
+            &env,
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            100,
+            i as u8,
+        ));
+    }
+    assert_eq!(
+        client.try_batch_create_escrows(&oversized),
+        Err(Ok(EscrowError::TooManyDisbursements))
+    );
+
+    // 4. Invalid item in second slot fails atomically with zero token movement.
+    let bad_amount = vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_000, 1),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 0, 2),
+    ];
+    assert_eq!(
+        client.try_batch_create_escrows(&bad_amount),
+        Err(Ok(EscrowError::ZeroAmount))
+    );
+
+    let mut bad_bps_item =
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_000, 3);
+    bad_bps_item.cancellation_penalty_bps = 10_001;
+    assert_eq!(
+        client.try_batch_create_escrows(&vec![&env, bad_bps_item]),
+        Err(Ok(EscrowError::InvalidBps))
+    );
+
+    let mut bad_rate_item =
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_000, 4);
+    bad_rate_item.committed_rate = Some(0);
+    assert_eq!(
+        client.try_batch_create_escrows(&vec![&env, bad_rate_item]),
+        Err(Ok(EscrowError::ZeroAmount))
+    );
+
+    let mut overflow_lock =
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_000, 5);
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+    overflow_lock.lock_duration = u64::MAX;
+    assert_eq!(
+        client.try_batch_create_escrows(&vec![&env, overflow_lock]),
+        Err(Ok(EscrowError::ArithmeticOverflow))
+    );
+
+    // 5. Hourly volume limit enforced cumulatively across batch items.
+    client.set_token_volume_limit(&admin, &token_client.address, &2_500);
+    let over_limit = vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_500, 6),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 1_500, 7),
+    ];
+    assert_eq!(
+        client.try_batch_create_escrows(&over_limit),
+        Err(Ok(EscrowError::HourlyVolumeLimitExceeded))
+    );
+    client.set_token_volume_limit(&admin, &token_client.address, &0);
+
+    // 6. Restricted corridor (Issue #54) cannot be bypassed via batch_create_escrows.
+    client.set_corridor_merkle_root(
+        &admin,
+        &token_client.address,
+        &BytesN::from_array(&env, &[0x99; 32]),
+    );
+    assert_eq!(
+        client.try_batch_create_escrows(&single),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    client.clear_corridor_merkle_root(&admin, &token_client.address);
+
+    // 7. Token whitelist & clawback policies enforced.
+    client.set_token_clawback_flag(&admin, &token_client.address, &true);
+    client.set_allow_clawback_tokens(&admin, &false);
+    assert_eq!(
+        client.try_batch_create_escrows(&single),
+        Err(Ok(EscrowError::ClawbackNotAllowed))
+    );
+    client.set_allow_clawback_tokens(&admin, &true);
+
+    let other_token = Address::generate(&env);
+    client.set_token_whitelist(&admin, &other_token, &true);
+    assert_eq!(
+        client.try_batch_create_escrows(&single),
+        Err(Ok(EscrowError::TokenNotWhitelisted))
+    );
+    client.set_token_whitelist(&admin, &token_client.address, &true);
+
+    // Zero funds or state should have been mutated by any rejected call above.
+    assert_eq!(client.get_counter(), 0);
+    assert_eq!(token_client.balance(&contract_id), 0);
+
+    // 8. Exact MAX_BATCH_SIZE boundary succeeds.
+    let mut max_batch: Vec<EscrowInitParams> = Vec::new(&env);
+    for i in 0..MAX_BATCH_SIZE {
+        max_batch.push_back(make_batch_init_param(
+            &env,
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            500,
+            i as u8,
+        ));
+    }
+    let ids = client.batch_create_escrows(&max_batch);
+    assert_eq!(ids.len(), MAX_BATCH_SIZE);
+    assert_eq!(client.get_counter(), u64::from(MAX_BATCH_SIZE));
+    assert_eq!(
+        token_client.balance(&contract_id),
+        500 * i128::from(MAX_BATCH_SIZE)
+    );
+}
+
+#[test]
+fn test_batch_release_success_fees_referrals_and_aggregation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let referrer = Address::generate(&env);
+
+    // 4 escrows:
+    //  #1: 10_000 -> b1 (with referrer): fee=200 (ref=40, treas=160), payout=9_800
+    //  #2:  5_000 -> b1 (no referrer):   fee=100 (ref=0,  treas=100), payout=4_900
+    //  #3: 10_000 -> b2 (with referrer): fee=200 (ref=40, treas=160), payout=9_800
+    //  #4:  5_000 -> b2 (no referrer):   fee=100 (ref=0,  treas=100), payout=4_900
+    // Totals: b1=14_700, b2=14_700, referrer=80, treasury=520 (sum=30_000)
+    let mut p1 = make_batch_init_param(&env, &payer, &b1, &token_client.address, 10_000, 1);
+    p1.referrer = Some(referrer.clone());
+    let p2 = make_batch_init_param(&env, &payer, &b1, &token_client.address, 5_000, 2);
+    let mut p3 = make_batch_init_param(&env, &payer, &b2, &token_client.address, 10_000, 3);
+    p3.referrer = Some(referrer.clone());
+    let p4 = make_batch_init_param(&env, &payer, &b2, &token_client.address, 5_000, 4);
+
+    let ids = client.batch_create_escrows(&vec![&env, p1, p2, p3, p4]);
+    client.batch_release(&ids);
+
+    // Exactly 4 aggregated outbound transfers (treasury, referrer, b1, b2) rather
+    // than 4 payouts + 4 treasury + 2 referral = 10 individual transfers.
+    let transfer_events = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(addr, topics, _)| {
+            *addr == token_client.address
+                && topics
+                    .get(0)
+                    .and_then(|t| Symbol::try_from_val(&env, &t).ok())
+                    == Some(symbol_short!("transfer"))
+        })
+        .count();
+    assert_eq!(transfer_events, 4);
+
+    for id in ids.iter() {
+        assert_eq!(client.get_escrow(&id).status, EscrowStatus::Disbursed);
+    }
+    assert_eq!(token_client.balance(&b1), 14_700);
+    assert_eq!(token_client.balance(&b2), 14_700);
+    assert_eq!(token_client.balance(&referrer), 80);
+    assert_eq!(token_client.balance(&treasury), 520);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_batch_release_to_anchor_auth_clawback_and_oracle_disputes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer1, _, anchor, token_client, token_admin) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &100); // 1% fee
+
+    let payer2 = Address::generate(&env);
+    let rogue = Address::generate(&env);
+    let admin2 = Address::generate(&env);
+    client.add_admin(&admin, &admin2);
+    token_admin.mint(&payer2, &20_000);
+
+    // Configure mock rate oracle with 5% max deviation (500 bps) and rate = 1_000.
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle_id, 1_000);
+    client.configure_rate_oracle(&admin, &oracle_id, &500);
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+
+    // #1 (payer1, 10_000, compliant rate 1_000)
+    // #2 (payer1, 10_000, deviated rate 500 -> should become Disputed)
+    // #3 (payer2, 10_000, no committed rate)
+    let mut p1 = make_batch_init_param(&env, &payer1, &b1, &token_client.address, 10_000, 1);
+    p1.committed_rate = Some(1_000);
+    let mut p2 = make_batch_init_param(&env, &payer1, &b2, &token_client.address, 10_000, 2);
+    p2.committed_rate = Some(500);
+    let p3 = make_batch_init_param(&env, &payer2, &b3, &token_client.address, 10_000, 3);
+
+    let ids = client.batch_create_escrows(&vec![&env, p1, p2, p3]);
+    assert_eq!(ids.len(), 3);
+
+    // Unauthorized rogue rejected.
+    assert_eq!(
+        client.try_batch_release_to_anchor(&rogue, &anchor, &ids),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // payer1 cannot release a batch that includes payer2's escrow (#3).
+    assert_eq!(
+        client.try_batch_release_to_anchor(&payer1, &anchor, &ids),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Secondary admin releases all 3: #1 and #3 disburse to anchor, #2 is disputed.
+    client.batch_release_to_anchor(&admin2, &anchor, &ids);
+
+    // Verify aggregated transfers: only 2 SAC transfers (1 to treasury, 1 to anchor)!
+    let transfer_events = env
+        .events()
+        .all()
+        .iter()
+        .filter(|(addr, topics, _)| {
+            *addr == token_client.address
+                && topics
+                    .get(0)
+                    .and_then(|t| Symbol::try_from_val(&env, &t).ok())
+                    == Some(symbol_short!("transfer"))
+        })
+        .count();
+    assert_eq!(transfer_events, 2);
+
+    assert_eq!(client.get_escrow(&1).status, EscrowStatus::Disbursed);
+    assert_eq!(client.get_escrow(&2).status, EscrowStatus::Disputed);
+    assert_eq!(client.get_escrow(&3).status, EscrowStatus::Disbursed);
+    // Payout = 2 * 9_900 = 19_800; treasury = 2 * 100 = 200; contract retains 10_000 for disputed #2.
+    assert_eq!(token_client.balance(&anchor), 19_800);
+    assert_eq!(token_client.balance(&treasury), 200);
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+
+    // Test graceful clawback handling across multiple escrows in a batch.
+    // First resolve disputed #2 so contract balance is 0.
+    client.resolve_dispute(&2, &admin, &10_000, &0);
+    assert_eq!(token_client.balance(&contract_id), 0);
+
+    let claw_ids = client.batch_create_escrows(&vec![
+        &env,
+        make_batch_init_param(&env, &payer1, &b1, &token_client.address, 6_000, 10),
+        make_batch_init_param(&env, &payer1, &b2, &token_client.address, 6_000, 11),
+    ]);
+    // Simulate external SAC clawback removing 4_000 (leaving 8_000 for 12_000 nominal).
+    env.as_contract(&contract_id, || {
+        token_client.transfer(&contract_id, &admin, &4_000);
+    });
+    assert_eq!(token_client.balance(&contract_id), 8_000);
+
+    client.batch_release_to_anchor(&payer1, &anchor, &claw_ids);
+    // Escrow 4 distributes 6_000 (5_940 anchor + 60 treasury); Escrow 5 distributes remaining 2_000 (1_980 + 20).
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(token_client.balance(&anchor), 19_800 + 5_940 + 1_980);
+    assert_eq!(token_client.balance(&treasury), 200 + 60 + 20);
+}
+
+#[test]
+fn test_batch_release_error_cases_and_duplicate_protection() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 50_000);
+
+    // 1. Uninitialized rejected.
+    assert_eq!(
+        client.try_batch_release(&vec![&env, 1]),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &0);
+
+    // 2. Empty and oversized batches rejected.
+    assert_eq!(
+        client.try_batch_release(&Vec::new(&env)),
+        Err(Ok(EscrowError::EmptyDisbursement))
+    );
+    let mut too_many: Vec<u64> = Vec::new(&env);
+    for i in 1..=(u64::from(MAX_BATCH_SIZE) + 1) {
+        too_many.push_back(i);
+    }
+    assert_eq!(
+        client.try_batch_release(&too_many),
+        Err(Ok(EscrowError::TooManyDisbursements))
+    );
+
+    // 3. Create 2 funded escrows.
+    let ids = client.batch_create_escrows(&vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 1),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 2),
+    ]);
+    assert_eq!(ids, vec![&env, 1, 2]);
+
+    // 4. Duplicate escrow ID rejected atomically (prevents double-spend).
+    assert_eq!(
+        client.try_batch_release(&vec![&env, 1, 1]),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_escrow(&1).status, EscrowStatus::Funded);
+    assert_eq!(token_client.balance(&contract_id), 10_000);
+
+    // 5. Missing escrow ID rejected atomically.
+    assert_eq!(
+        client.try_batch_release(&vec![&env, 1, 999]),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+    assert_eq!(client.get_escrow(&1).status, EscrowStatus::Funded);
+
+    // 6. Already-disbursed escrow in batch rejected atomically.
+    client.release_to_anchor(&1, &payer, &anchor);
+    assert_eq!(
+        client.try_batch_release(&vec![&env, 2, 1]),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_escrow(&2).status, EscrowStatus::Funded);
+    assert_eq!(token_client.balance(&contract_id), 5_000);
+}
+
+#[test]
+fn test_gas_benchmark_batch_vs_sequential_create_and_release() {
+    const N: u32 = 10;
+
+    // ── Sequential baseline: 10 × create_escrow + 10 × release_to_anchor ────
+    let seq_env = Env::default();
+    seq_env.mock_all_auths();
+    let (seq_client, _, seq_admin, seq_treasury, seq_payer, _, seq_anchor, seq_token, _) =
+        setup_test_env(&seq_env, 1_000_000);
+    seq_client.init(&seq_admin, &seq_treasury, &200);
+
+    let mut seq_create_cpu: u64 = 0;
+    let mut seq_create_mem: u64 = 0;
+    let mut seq_ids = std::vec::Vec::new();
+    for i in 0..N {
+        let ben = Address::generate(&seq_env);
+        let id = seq_client.create_escrow(
+            &seq_payer,
+            &ben,
+            &seq_token.address,
+            &1_000,
+            &BytesN::from_array(&seq_env, &[i as u8; 32]),
+            &3_600,
+        );
+        let budget = seq_env.cost_estimate().budget();
+        seq_create_cpu += budget.cpu_instruction_cost();
+        seq_create_mem += budget.memory_bytes_cost();
+        seq_ids.push(id);
+    }
+
+    let mut seq_release_cpu: u64 = 0;
+    let mut seq_release_mem: u64 = 0;
+    for id in &seq_ids {
+        seq_client.release_to_anchor(id, &seq_admin, &seq_anchor);
+        let budget = seq_env.cost_estimate().budget();
+        seq_release_cpu += budget.cpu_instruction_cost();
+        seq_release_mem += budget.memory_bytes_cost();
+    }
+
+    // ── Batch invocation: batch_create_escrows(10) + batch_release(10) ──────
+    let batch_env = Env::default();
+    batch_env.mock_all_auths();
+    let (batch_client, _, b_admin, b_treasury, b_payer, _, _, b_token, _) =
+        setup_test_env(&batch_env, 1_000_000);
+    batch_client.init(&b_admin, &b_treasury, &200);
+
+    let mut batch_items: Vec<EscrowInitParams> = Vec::new(&batch_env);
+    for i in 0..N {
+        let ben = Address::generate(&batch_env);
+        batch_items.push_back(make_batch_init_param(
+            &batch_env,
+            &b_payer,
+            &ben,
+            &b_token.address,
+            1_000,
+            i as u8,
+        ));
+    }
+    let batch_ids = batch_client.batch_create_escrows(&batch_items);
+    let batch_create_sample = record_gas(&batch_env, "batch_create_escrows", "N=10 escrows");
+
+    batch_client.batch_release(&batch_ids);
+    let batch_release_sample =
+        record_gas(&batch_env, "batch_release", "N=10 distinct beneficiaries");
+
+    // ── Batch release to single anchor address: batch_release_to_anchor(10) ─
+    let anchor_env = Env::default();
+    anchor_env.mock_all_auths();
+    let (a_client, _, a_admin, a_treasury, a_payer, _, a_anchor, a_token, _) =
+        setup_test_env(&anchor_env, 1_000_000);
+    a_client.init(&a_admin, &a_treasury, &200);
+
+    let mut a_items: Vec<EscrowInitParams> = Vec::new(&anchor_env);
+    for i in 0..N {
+        let ben = Address::generate(&anchor_env);
+        a_items.push_back(make_batch_init_param(
+            &anchor_env,
+            &a_payer,
+            &ben,
+            &a_token.address,
+            1_000,
+            i as u8,
+        ));
+    }
+    let a_ids = a_client.batch_create_escrows(&a_items);
+    a_client.batch_release_to_anchor(&a_admin, &a_anchor, &a_ids);
+    let batch_anchor_sample = record_gas(&anchor_env, "batch_release_to_anchor", "N=10 to anchor");
+
+    // Empirical assertions: batch execution must strictly outperform N sequential calls.
+    assert!(
+        batch_create_sample.cpu < seq_create_cpu,
+        "batch_create_escrows CPU ({}) must be lower than 10x create_escrow ({seq_create_cpu})",
+        batch_create_sample.cpu
+    );
+    assert!(
+        batch_create_sample.mem < seq_create_mem,
+        "batch_create_escrows mem ({}) must be lower than 10x create_escrow ({seq_create_mem})",
+        batch_create_sample.mem
+    );
+    assert!(
+        batch_release_sample.cpu < seq_release_cpu,
+        "batch_release CPU ({}) must be lower than 10x release_to_anchor ({seq_release_cpu})",
+        batch_release_sample.cpu
+    );
+    assert!(
+        batch_release_sample.mem < seq_release_mem,
+        "batch_release mem ({}) must be lower than 10x release_to_anchor ({seq_release_mem})",
+        batch_release_sample.mem
+    );
+    assert!(
+        batch_anchor_sample.cpu < batch_release_sample.cpu,
+        "batch_release_to_anchor CPU ({}) should save even more than distinct-beneficiary batch_release ({})",
+        batch_anchor_sample.cpu,
+        batch_release_sample.cpu
+    );
+
+    let samples = [
+        GasSample {
+            entrypoint: "create_escrow (10x seq)",
+            payload: "10 individual calls".into(),
+            cpu: seq_create_cpu,
+            mem: seq_create_mem,
+        },
+        batch_create_sample,
+        GasSample {
+            entrypoint: "release_to_anchor (10x seq)",
+            payload: "10 individual calls".into(),
+            cpu: seq_release_cpu,
+            mem: seq_release_mem,
+        },
+        batch_release_sample,
+        batch_anchor_sample,
+    ];
+    print_gas_table("Batch vs Sequential Gas Benchmark (N = 10)", &samples);
+}
+
+// ── Issue #56: Comprehensive contract event indexing schema ──────────────────
+
+struct IndexedEscrowEvent {
+    action: Symbol,
+    escrow_id: u64,
+    token: Address,
+    amount: i128,
+    payer: Address,
+    counterparty: Address,
+    profile_hash: BytesN<32>,
+}
+
+/// Extracts and validates every standardized `("Escrow", action, escrow_id, token, amount)`
+/// contract event emitted by `contract_id` in the most recent invocation.
+fn find_indexed_escrow_events(
+    env: &Env,
+    contract_id: &Address,
+) -> std::vec::Vec<IndexedEscrowEvent> {
+    let ns = Symbol::new(env, EVENT_NAMESPACE_ESCROW);
+    let mut results = std::vec::Vec::new();
+    for (addr, topics, data) in env.events().all().iter() {
+        if addr != *contract_id || topics.is_empty() {
+            continue;
+        }
+        let first = topics.get(0).unwrap();
+        if Symbol::try_from_val(env, &first) != Ok(ns.clone()) {
+            continue;
+        }
+        // Assert exact 5-element Soroban SDK v22 compliant topic layout:
+        // [Symbol("Escrow"), Symbol(action), u64, Address, i128]
+        assert_eq!(
+            topics.len(),
+            5,
+            "standardized Escrow event must have exactly 5 indexed topics"
+        );
+        let action = Symbol::try_from_val(env, &topics.get(1).unwrap())
+            .expect("topic[1] must be an action Symbol");
+        let escrow_id = u64::try_from_val(env, &topics.get(2).unwrap())
+            .expect("topic[2] must be escrow_id u64");
+        let token = Address::try_from_val(env, &topics.get(3).unwrap())
+            .expect("topic[3] must be token Address");
+        let amount =
+            i128::try_from_val(env, &topics.get(4).unwrap()).expect("topic[4] must be amount i128");
+        let (payer, counterparty, profile_hash): (Address, Address, BytesN<32>) =
+            <(Address, Address, BytesN<32>)>::try_from_val(env, &data)
+                .expect("data payload must decode to (payer, counterparty, profile_hash)");
+
+        results.push(IndexedEscrowEvent {
+            action,
+            escrow_id,
+            token,
+            amount,
+            payer,
+            counterparty,
+            profile_hash,
+        });
+    }
+    results
+}
+
+#[test]
+fn test_indexed_event_schema_core_lifecycle_actions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+    let profile = BytesN::from_array(&env, &[0x56u8; 32]);
+
+    // 1. created
+    let id1 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &500,
+    );
+    let created = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].action, Symbol::new(&env, EVENT_ACTION_CREATED));
+    assert_eq!(created[0].escrow_id, id1);
+    assert_eq!(created[0].token, token_client.address);
+    assert_eq!(created[0].amount, 10_000);
+    assert_eq!(created[0].payer, payer);
+    assert_eq!(created[0].counterparty, beneficiary);
+    assert_eq!(created[0].profile_hash, profile);
+
+    // 2. released (release_to_anchor with 2% fee -> 9_800 payout)
+    client.release_to_anchor(&id1, &payer, &anchor);
+    let released = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(released[0].escrow_id, id1);
+    assert_eq!(released[0].token, token_client.address);
+    assert_eq!(released[0].amount, 9_800);
+    assert_eq!(released[0].payer, payer);
+    assert_eq!(released[0].counterparty, anchor);
+    assert_eq!(released[0].profile_hash, profile);
+
+    // 3. refunded (refund after unlock)
+    let id2 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &100,
+    );
+    env.ledger().with_mut(|l| l.timestamp = 1_200);
+    client.refund(&id2);
+    let refunded = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(refunded.len(), 1);
+    assert_eq!(refunded[0].action, Symbol::new(&env, EVENT_ACTION_REFUNDED));
+    assert_eq!(refunded[0].escrow_id, id2);
+    assert_eq!(refunded[0].token, token_client.address);
+    assert_eq!(refunded[0].amount, 5_000);
+    assert_eq!(refunded[0].payer, payer);
+    assert_eq!(refunded[0].counterparty, beneficiary);
+    assert_eq!(refunded[0].profile_hash, profile);
+
+    // 4. disputed (arbiter resolve_dispute)
+    let id3 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &8_000,
+        &profile,
+        &500,
+    );
+    client.resolve_dispute(&id3, &admin, &4_000, &6_000);
+    let disputed = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(disputed.len(), 1);
+    assert_eq!(disputed[0].action, Symbol::new(&env, EVENT_ACTION_DISPUTED));
+    assert_eq!(disputed[0].escrow_id, id3);
+    assert_eq!(disputed[0].token, token_client.address);
+    assert_eq!(disputed[0].amount, 8_000);
+    assert_eq!(disputed[0].payer, payer);
+    assert_eq!(disputed[0].counterparty, beneficiary);
+    assert_eq!(disputed[0].profile_hash, profile);
+}
+
+#[test]
+fn test_indexed_event_schema_extended_lifecycle_paths() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 200_000);
+    client.init(&admin, &treasury, &100); // 1% fee
+    env.ledger().with_mut(|l| l.timestamp = 10_000);
+
+    let profile = BytesN::from_array(&env, &[0x61u8; 32]);
+
+    // 1. cancel_escrow -> action "refunded" with net refund amount.
+    let cancel_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 1_000, // max 10%
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    env.ledger().with_mut(|l| l.timestamp = 10_500); // 50% elapsed -> 5% penalty = 500, refund = 9_500
+    client.cancel_escrow(&cancel_id, &payer);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_REFUNDED));
+    assert_eq!(ev[0].escrow_id, cancel_id);
+    assert_eq!(ev[0].token, token_client.address);
+    assert_eq!(ev[0].amount, 9_500);
+
+    // 2. release_split -> action "released" with net distributable amount.
+    let split_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    let leg_a = Address::generate(&env);
+    let leg_b = Address::generate(&env);
+    client.release_split(
+        &split_id,
+        &payer,
+        &vec![
+            &env,
+            commitment(&env, &leg_a, 5_000, 0x01),
+            commitment(&env, &leg_b, 4_900, 0x02),
+        ],
+    );
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, split_id);
+    assert_eq!(ev[0].amount, 9_900);
+
+    // 3. accept_settlement -> action "released".
+    let settle_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &6_000,
+        &profile,
+        &1_000,
+    );
+    client.propose_settlement(&settle_id, &5_000);
+    client.accept_settlement(&settle_id);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, settle_id);
+    assert_eq!(ev[0].amount, 6_000);
+
+    // 4. release_with_preimage (HTLC) -> action "released".
+    let preimage = Bytes::from_slice(&env, b"secret-preimage-56");
+    let hashlock: BytesN<32> = env.crypto().sha256(&preimage).into();
+    let htlc_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock),
+        secondary_beneficiary: None,
+    });
+    client.release_with_preimage(&htlc_id, &preimage);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, htlc_id);
+    assert_eq!(ev[0].amount, 9_900);
+
+    // 5. redirect_disbursement (secondary fallback) -> action "released" with fallback address.
+    let fallback = Address::generate(&env);
+    let fb_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: Some(fallback.clone()),
+    });
+    client.redirect_disbursement(&fb_id, &payer);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, fb_id);
+    assert_eq!(ev[0].amount, 9_900);
+    assert_eq!(ev[0].counterparty, fallback);
+
+    // 6. Rate oracle deviation -> action "disputed".
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle_id, 2_000);
+    client.configure_rate_oracle(&admin, &oracle_id, &100); // 1% max deviation
+    let rate_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 7_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: Some(1_000),
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    client.release_to_anchor(&rate_id, &payer, &anchor);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_DISPUTED));
+    assert_eq!(ev[0].escrow_id, rate_id);
+    assert_eq!(ev[0].token, token_client.address);
+    assert_eq!(ev[0].amount, 7_000);
+}
+
+#[test]
+fn test_indexed_event_schema_batch_and_sdk_v22_compliance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+
+    // Batch create emits one standardized ("Escrow", "created", id, token, amount) per escrow.
+    let items = vec![
+        &env,
+        make_batch_init_param(&env, &payer, &b1, &token_client.address, 2_000, 1),
+        make_batch_init_param(&env, &payer, &b2, &token_client.address, 4_000, 2),
+        make_batch_init_param(&env, &payer, &b3, &token_client.address, 6_000, 3),
+    ];
+    let ids = client.batch_create_escrows(&items);
+    let created = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(created.len(), 3);
+    let expected_amounts = [2_000i128, 4_000, 6_000];
+    let expected_bens = [b1.clone(), b2.clone(), b3.clone()];
+    for i in 0..3 {
+        assert_eq!(created[i].action, Symbol::new(&env, EVENT_ACTION_CREATED));
+        assert_eq!(created[i].escrow_id, ids.get(i as u32).unwrap());
+        assert_eq!(created[i].token, token_client.address);
+        assert_eq!(created[i].amount, expected_amounts[i]);
+        assert_eq!(created[i].counterparty, expected_bens[i]);
+    }
+
+    // Batch release emits one standardized ("Escrow", "released", id, token, payout) per escrow.
+    client.batch_release(&ids);
+    let released = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(released.len(), 3);
+    let expected_payouts = [1_960i128, 3_920, 5_880]; // 2% fee deducted
+    for i in 0..3 {
+        assert_eq!(released[i].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+        assert_eq!(released[i].escrow_id, ids.get(i as u32).unwrap());
+        assert_eq!(released[i].token, token_client.address);
+        assert_eq!(released[i].amount, expected_payouts[i]);
+        assert_eq!(released[i].counterparty, expected_bens[i]);
+    }
+
+    // Failed/reverted operation emits zero standardized Escrow events.
+    let res = client.try_create_escrow(
+        &payer,
+        &b1,
+        &token_client.address,
+        &0,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &100,
+    );
+    assert_eq!(res, Err(Ok(EscrowError::ZeroAmount)));
+    assert!(find_indexed_escrow_events(&env, &contract_id).is_empty());
+}
+
+// ── Issue #68: Automated ledger sequence checkpointing ───────────────────────
+
+#[test]
+fn test_ledger_sequence_checkpoint_creation_and_core_transitions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &100);
+
+    let profile = BytesN::from_array(&env, &[0x68u8; 32]);
+
+    // Missing escrow returns EscrowNotFound.
+    assert_eq!(
+        client.try_get_escrow_checkpoint(&999),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+
+    // 1. Creation at ledger 100 stamps last_ledger_sequence = 100.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 100;
+        l.timestamp = 1_000;
+    });
+    let id1 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &500,
+    );
+    assert_eq!(client.get_escrow(&id1).last_ledger_sequence, 100);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 100);
+
+    // Advancing the ledger without state changes leaves the checkpoint unchanged.
+    env.ledger().with_mut(|l| l.sequence_number = 142);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 100);
+
+    // Release at ledger 142 advances checkpoint to 142.
+    client.release_to_anchor(&id1, &payer, &anchor);
+    assert_eq!(client.get_escrow(&id1).last_ledger_sequence, 142);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 142);
+
+    // Failed duplicate release at ledger 999 must not alter checkpoint.
+    env.ledger().with_mut(|l| l.sequence_number = 999);
+    assert_eq!(
+        client.try_release_to_anchor(&id1, &payer, &anchor),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id1), 142);
+
+    // 2. Refund transitions checkpoint from 200 -> 275.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 200;
+        l.timestamp = 2_000;
+    });
+    let id2 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &100,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id2), 200);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 275;
+        l.timestamp = 2_200;
+    });
+    client.refund(&id2);
+    assert_eq!(client.get_escrow(&id2).last_ledger_sequence, 275);
+    assert_eq!(client.get_escrow_checkpoint(&id2), 275);
+
+    // 3. Dispute resolution transitions checkpoint from 300 -> 388.
+    env.ledger().with_mut(|l| l.sequence_number = 300);
+    let id3 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &8_000,
+        &profile,
+        &500,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id3), 300);
+
+    env.ledger().with_mut(|l| l.sequence_number = 388);
+    client.resolve_dispute(&id3, &admin, &5_000, &5_000);
+    assert_eq!(client.get_escrow(&id3).last_ledger_sequence, 388);
+    assert_eq!(client.get_escrow_checkpoint(&id3), 388);
+}
+
+#[test]
+fn test_ledger_sequence_checkpoint_extended_and_batch_transitions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 200_000);
+    client.init(&admin, &treasury, &100);
+
+    let profile = BytesN::from_array(&env, &[0x69u8; 32]);
+
+    // 1. cancel_escrow: 400 -> 415
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 400;
+        l.timestamp = 10_000;
+    });
+    let cancel_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &4_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&cancel_id), 400);
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 415;
+        l.timestamp = 10_100;
+    });
+    client.cancel_escrow(&cancel_id, &payer);
+    assert_eq!(client.get_escrow_checkpoint(&cancel_id), 415);
+
+    // 2. release_split: 420 -> 450
+    env.ledger().with_mut(|l| l.sequence_number = 420);
+    let split_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&split_id), 420);
+    env.ledger().with_mut(|l| l.sequence_number = 450);
+    let leg = Address::generate(&env);
+    client.release_split(
+        &split_id,
+        &payer,
+        &vec![&env, commitment(&env, &leg, 9_900, 1)],
+    );
+    assert_eq!(client.get_escrow_checkpoint(&split_id), 450);
+
+    // 3. accept_settlement: 460 -> 490
+    env.ledger().with_mut(|l| l.sequence_number = 460);
+    let settle_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+    );
+    client.propose_settlement(&settle_id, &5_000);
+    env.ledger().with_mut(|l| l.sequence_number = 490);
+    client.accept_settlement(&settle_id);
+    assert_eq!(client.get_escrow_checkpoint(&settle_id), 490);
+
+    // 4. release_with_preimage: 500 -> 510
+    let preimage = Bytes::from_slice(&env, b"checkpoint-htlc-secret");
+    let hashlock: BytesN<32> = env.crypto().sha256(&preimage).into();
+    env.ledger().with_mut(|l| l.sequence_number = 500);
+    let htlc_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 5_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock),
+        secondary_beneficiary: None,
+    });
+    assert_eq!(client.get_escrow_checkpoint(&htlc_id), 500);
+    env.ledger().with_mut(|l| l.sequence_number = 510);
+    client.release_with_preimage(&htlc_id, &preimage);
+    assert_eq!(client.get_escrow_checkpoint(&htlc_id), 510);
+
+    // 5. redirect_disbursement: 520 -> 530
+    let fallback = Address::generate(&env);
+    env.ledger().with_mut(|l| l.sequence_number = 520);
+    let fb_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 5_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: Some(fallback),
+    });
+    assert_eq!(client.get_escrow_checkpoint(&fb_id), 520);
+    env.ledger().with_mut(|l| l.sequence_number = 530);
+    client.redirect_disbursement(&fb_id, &payer);
+    assert_eq!(client.get_escrow_checkpoint(&fb_id), 530);
+
+    // 6. handle_clawback (540 -> 555) and sync_clawback (555 -> 565)
+    env.ledger().with_mut(|l| l.sequence_number = 540);
+    let claw_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 540);
+    env.ledger().with_mut(|l| l.sequence_number = 555);
+    client.handle_clawback(&claw_id, &2_000);
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 555);
+
+    env.as_contract(&contract_id, || {
+        token_client.transfer(&contract_id, &admin, &3_000);
+    });
+    env.ledger().with_mut(|l| l.sequence_number = 565);
+    client.sync_clawback(&claw_id);
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 565);
+
+    // 7. Oracle rate dispute (570 -> 585) then resolve_dispute (585 -> 600)
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle_id, 2_000);
+    client.configure_rate_oracle(&admin, &oracle_id, &100);
+    env.ledger().with_mut(|l| l.sequence_number = 570);
+    let rate_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 6_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: Some(1_000),
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 570);
+    env.ledger().with_mut(|l| l.sequence_number = 585);
+    client.release_to_anchor(&rate_id, &payer, &anchor);
+    assert_eq!(client.get_escrow(&rate_id).status, EscrowStatus::Disputed);
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 585);
+
+    env.ledger().with_mut(|l| l.sequence_number = 600);
+    client.resolve_dispute(&rate_id, &admin, &10_000, &0);
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 600);
+
+    // 8. batch_create_escrows (700) and batch_release (750)
+    env.ledger().with_mut(|l| l.sequence_number = 700);
+    let b_ids = client.batch_create_escrows(&vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 2_000, 1),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 3_000, 2),
+    ]);
+    for id in b_ids.iter() {
+        assert_eq!(client.get_escrow_checkpoint(&id), 700);
+    }
+    env.ledger().with_mut(|l| l.sequence_number = 750);
+    client.batch_release(&b_ids);
+    for id in b_ids.iter() {
+        assert_eq!(client.get_escrow_checkpoint(&id), 750);
+    }
+
+    // 9. Realistic mainnet-scale ledger sequence numbers (50_000_000 -> 50_012_345).
+    let high_env = Env::default();
+    high_env.mock_all_auths();
+    high_env
+        .ledger()
+        .with_mut(|l| l.sequence_number = 50_000_000);
+    let (h_client, _, h_admin, h_treasury, h_payer, h_ben, h_anchor, h_token, _) =
+        setup_test_env(&high_env, 10_000);
+    h_client.init(&h_admin, &h_treasury, &0);
+    let high_id = h_client.create_escrow(
+        &h_payer,
+        &h_ben,
+        &h_token.address,
+        &1_000,
+        &BytesN::from_array(&high_env, &[0x69u8; 32]),
+        &100,
+    );
+    assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_000_000);
+    high_env
+        .ledger()
+        .with_mut(|l| l.sequence_number = 50_012_345);
+    h_client.release_to_anchor(&high_id, &h_payer, &h_anchor);
+    assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_012_345);
+}
