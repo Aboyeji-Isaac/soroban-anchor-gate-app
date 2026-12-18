@@ -204,6 +204,15 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Persists an `EscrowRecord` after stamping `last_ledger_sequence` with the
+    /// current Soroban ledger sequence number (Issue 68).
+    fn save_escrow_record(env: &Env, escrow_id: u64, record: &mut EscrowRecord) {
+        record.last_ledger_sequence = env.ledger().sequence();
+        env.storage()
+            .persistent()
+            .set(&DataKey::Escrow(escrow_id), record);
+    }
+
     /// Emits a standardized Soroban SDK v22 indexed contract event for escrow
     /// lifecycle transitions to support uniform downstream ingestion.
     ///
@@ -326,7 +335,7 @@ impl EscrowGate {
             .checked_add(lock_duration)
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
-        let record = EscrowRecord {
+        let mut record = EscrowRecord {
             payer: payer.clone(),
             beneficiary: beneficiary.clone(),
             token: token.clone(),
@@ -334,12 +343,14 @@ impl EscrowGate {
             profile_hash: profile_hash.clone(),
             status: EscrowStatus::Funded,
             unlock_timestamp,
+            last_ledger_sequence: env.ledger().sequence(),
         };
 
         let key = DataKey::Escrow(counter);
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, counter, &mut record);
+        let terms_key = DataKey::EscrowTerms(counter);
         env.storage().persistent().set(
-            &DataKey::EscrowTerms(counter),
+            &terms_key,
             &EscrowTerms {
                 created_at: current_time,
                 cancellation_penalty_bps: 0,
@@ -351,6 +362,11 @@ impl EscrowGate {
         );
         env.storage().persistent().extend_ttl(
             &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage().persistent().extend_ttl(
+            &terms_key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
             PERSISTENT_EXTEND_TTL_AMOUNT,
         );
@@ -509,7 +525,7 @@ impl EscrowGate {
 
             if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
                 record.status = EscrowStatus::Disputed;
-                env.storage().persistent().set(&key, &record);
+                Self::save_escrow_record(&env, escrow_id, &mut record);
                 env.storage()
                     .persistent()
                     .set(&DataKey::RateDispute(escrow_id), &true);
@@ -581,13 +597,20 @@ impl EscrowGate {
                     )?;
                 }
             }
-            let recipient = anchor_override.as_ref().unwrap_or(&record.beneficiary);
+            let recipient = anchor_override
+                .clone()
+                .unwrap_or_else(|| record.beneficiary.clone());
             if payout_amount > 0 {
-                Self::accumulate_transfer(&mut transfers, &record.token, recipient, payout_amount)?;
+                Self::accumulate_transfer(
+                    &mut transfers,
+                    &record.token,
+                    &recipient,
+                    payout_amount,
+                )?;
             }
 
             record.status = EscrowStatus::Disbursed;
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -605,7 +628,7 @@ impl EscrowGate {
                 &record.token,
                 payout_amount,
                 &record.payer,
-                recipient,
+                &recipient,
                 &record.profile_hash,
             );
             released_count += 1;
@@ -873,7 +896,7 @@ impl EscrowGate {
             .ok_or(EscrowError::ArithmeticOverflow)?;
 
         record.status = EscrowStatus::Refunded;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -1120,7 +1143,7 @@ impl EscrowGate {
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
             record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
@@ -1205,7 +1228,7 @@ impl EscrowGate {
         }
 
         record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
@@ -1309,7 +1332,7 @@ impl EscrowGate {
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
             record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
@@ -1332,7 +1355,7 @@ impl EscrowGate {
 
         // Effects before interactions: mark the escrow terminal first.
         record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -1473,7 +1496,7 @@ impl EscrowGate {
         }
 
         record.status = EscrowStatus::Refunded;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
@@ -1664,7 +1687,7 @@ impl EscrowGate {
             amount
         };
 
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -1701,7 +1724,7 @@ impl EscrowGate {
             if balance == 0 {
                 record.status = EscrowStatus::Refunded;
             }
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2120,7 +2143,7 @@ impl EscrowGate {
         }
 
         record.status = EscrowStatus::Disputed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         if is_rate_dispute {
             env.storage()
                 .persistent()
@@ -2325,7 +2348,7 @@ impl EscrowGate {
 
         // Checks-Effects-Interactions: finalize state before external token transfers.
         record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().remove(&proposal_key);
         env.storage()
             .instance()
@@ -2476,7 +2499,7 @@ impl EscrowGate {
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
             record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
@@ -2561,7 +2584,7 @@ impl EscrowGate {
         }
 
         record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2686,7 +2709,7 @@ impl EscrowGate {
 
         if !Self::is_rate_within_limit(&env, escrow_id, &record)? {
             record.status = EscrowStatus::Disputed;
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, escrow_id, &mut record);
             env.storage()
                 .persistent()
                 .set(&DataKey::RateDispute(escrow_id), &true);
@@ -2767,7 +2790,7 @@ impl EscrowGate {
         }
 
         record.status = EscrowStatus::Disbursed;
-        env.storage().persistent().set(&key, &record);
+        Self::save_escrow_record(&env, escrow_id, &mut record);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2805,6 +2828,13 @@ impl EscrowGate {
             .persistent()
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)
+    }
+
+    /// Read-only query helper returning the last ledger sequence number at which
+    /// `escrow_id` was created or underwent a state update (Issue 68).
+    pub fn get_escrow_checkpoint(env: Env, escrow_id: u64) -> Result<u32, EscrowError> {
+        let record = Self::get_escrow(env, escrow_id)?;
+        Ok(record.last_ledger_sequence)
     }
 
     /// Paginated, read-only audit export of escrow records.
@@ -3744,7 +3774,7 @@ impl EscrowGate {
                 .checked_add(item.lock_duration)
                 .ok_or(EscrowError::ArithmeticOverflow)?;
 
-            let record = EscrowRecord {
+            let mut record = EscrowRecord {
                 payer: item.payer.clone(),
                 beneficiary: item.beneficiary.clone(),
                 token: item.token.clone(),
@@ -3752,10 +3782,11 @@ impl EscrowGate {
                 profile_hash: item.profile_hash.clone(),
                 status: EscrowStatus::Funded,
                 unlock_timestamp,
+                last_ledger_sequence: env.ledger().sequence(),
             };
 
             let key = DataKey::Escrow(counter);
-            env.storage().persistent().set(&key, &record);
+            Self::save_escrow_record(&env, counter, &mut record);
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,

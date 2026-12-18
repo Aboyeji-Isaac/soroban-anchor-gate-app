@@ -19,6 +19,7 @@ pub struct EscrowRecord {
     pub profile_hash: BytesN<32>,
     pub status: EscrowStatus,
     pub unlock_timestamp: u64,
+    pub last_ledger_sequence: u32,
 }
 
 #[contracttype]

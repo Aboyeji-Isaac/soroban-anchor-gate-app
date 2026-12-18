@@ -5810,3 +5810,295 @@ fn test_indexed_event_schema_batch_and_sdk_v22_compliance() {
     assert_eq!(res, Err(Ok(EscrowError::ZeroAmount)));
     assert!(find_indexed_escrow_events(&env, &contract_id).is_empty());
 }
+
+// ── Issue #68: Automated ledger sequence checkpointing ───────────────────────
+
+#[test]
+fn test_ledger_sequence_checkpoint_creation_and_core_transitions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &100);
+
+    let profile = BytesN::from_array(&env, &[0x68u8; 32]);
+
+    // Missing escrow returns EscrowNotFound.
+    assert_eq!(
+        client.try_get_escrow_checkpoint(&999),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+
+    // 1. Creation at ledger 100 stamps last_ledger_sequence = 100.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 100;
+        l.timestamp = 1_000;
+    });
+    let id1 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &500,
+    );
+    assert_eq!(client.get_escrow(&id1).last_ledger_sequence, 100);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 100);
+
+    // Advancing the ledger without state changes leaves the checkpoint unchanged.
+    env.ledger().with_mut(|l| l.sequence_number = 142);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 100);
+
+    // Release at ledger 142 advances checkpoint to 142.
+    client.release_to_anchor(&id1, &payer, &anchor);
+    assert_eq!(client.get_escrow(&id1).last_ledger_sequence, 142);
+    assert_eq!(client.get_escrow_checkpoint(&id1), 142);
+
+    // Failed duplicate release at ledger 999 must not alter checkpoint.
+    env.ledger().with_mut(|l| l.sequence_number = 999);
+    assert_eq!(
+        client.try_release_to_anchor(&id1, &payer, &anchor),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id1), 142);
+
+    // 2. Refund transitions checkpoint from 200 -> 275.
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 200;
+        l.timestamp = 2_000;
+    });
+    let id2 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &100,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id2), 200);
+
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 275;
+        l.timestamp = 2_200;
+    });
+    client.refund(&id2);
+    assert_eq!(client.get_escrow(&id2).last_ledger_sequence, 275);
+    assert_eq!(client.get_escrow_checkpoint(&id2), 275);
+
+    // 3. Dispute resolution transitions checkpoint from 300 -> 388.
+    env.ledger().with_mut(|l| l.sequence_number = 300);
+    let id3 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &8_000,
+        &profile,
+        &500,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&id3), 300);
+
+    env.ledger().with_mut(|l| l.sequence_number = 388);
+    client.resolve_dispute(&id3, &admin, &5_000, &5_000);
+    assert_eq!(client.get_escrow(&id3).last_ledger_sequence, 388);
+    assert_eq!(client.get_escrow_checkpoint(&id3), 388);
+}
+
+#[test]
+fn test_ledger_sequence_checkpoint_extended_and_batch_transitions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 200_000);
+    client.init(&admin, &treasury, &100);
+
+    let profile = BytesN::from_array(&env, &[0x69u8; 32]);
+
+    // 1. cancel_escrow: 400 -> 415
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 400;
+        l.timestamp = 10_000;
+    });
+    let cancel_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &4_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&cancel_id), 400);
+    env.ledger().with_mut(|l| {
+        l.sequence_number = 415;
+        l.timestamp = 10_100;
+    });
+    client.cancel_escrow(&cancel_id, &payer);
+    assert_eq!(client.get_escrow_checkpoint(&cancel_id), 415);
+
+    // 2. release_split: 420 -> 450
+    env.ledger().with_mut(|l| l.sequence_number = 420);
+    let split_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&split_id), 420);
+    env.ledger().with_mut(|l| l.sequence_number = 450);
+    let leg = Address::generate(&env);
+    client.release_split(
+        &split_id,
+        &payer,
+        &vec![&env, commitment(&env, &leg, 9_900, 1)],
+    );
+    assert_eq!(client.get_escrow_checkpoint(&split_id), 450);
+
+    // 3. accept_settlement: 460 -> 490
+    env.ledger().with_mut(|l| l.sequence_number = 460);
+    let settle_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+    );
+    client.propose_settlement(&settle_id, &5_000);
+    env.ledger().with_mut(|l| l.sequence_number = 490);
+    client.accept_settlement(&settle_id);
+    assert_eq!(client.get_escrow_checkpoint(&settle_id), 490);
+
+    // 4. release_with_preimage: 500 -> 510
+    let preimage = Bytes::from_slice(&env, b"checkpoint-htlc-secret");
+    let hashlock: BytesN<32> = env.crypto().sha256(&preimage).into();
+    env.ledger().with_mut(|l| l.sequence_number = 500);
+    let htlc_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 5_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock),
+        secondary_beneficiary: None,
+    });
+    assert_eq!(client.get_escrow_checkpoint(&htlc_id), 500);
+    env.ledger().with_mut(|l| l.sequence_number = 510);
+    client.release_with_preimage(&htlc_id, &preimage);
+    assert_eq!(client.get_escrow_checkpoint(&htlc_id), 510);
+
+    // 5. redirect_disbursement: 520 -> 530
+    let fallback = Address::generate(&env);
+    env.ledger().with_mut(|l| l.sequence_number = 520);
+    let fb_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 5_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: Some(fallback),
+    });
+    assert_eq!(client.get_escrow_checkpoint(&fb_id), 520);
+    env.ledger().with_mut(|l| l.sequence_number = 530);
+    client.redirect_disbursement(&fb_id, &payer);
+    assert_eq!(client.get_escrow_checkpoint(&fb_id), 530);
+
+    // 6. handle_clawback (540 -> 555) and sync_clawback (555 -> 565)
+    env.ledger().with_mut(|l| l.sequence_number = 540);
+    let claw_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 540);
+    env.ledger().with_mut(|l| l.sequence_number = 555);
+    client.handle_clawback(&claw_id, &2_000);
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 555);
+
+    env.as_contract(&contract_id, || {
+        token_client.transfer(&contract_id, &admin, &3_000);
+    });
+    env.ledger().with_mut(|l| l.sequence_number = 565);
+    client.sync_clawback(&claw_id);
+    assert_eq!(client.get_escrow_checkpoint(&claw_id), 565);
+
+    // 7. Oracle rate dispute (570 -> 585) then resolve_dispute (585 -> 600)
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle_id, 2_000);
+    client.configure_rate_oracle(&admin, &oracle_id, &100);
+    env.ledger().with_mut(|l| l.sequence_number = 570);
+    let rate_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 6_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: Some(1_000),
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 570);
+    env.ledger().with_mut(|l| l.sequence_number = 585);
+    client.release_to_anchor(&rate_id, &payer, &anchor);
+    assert_eq!(client.get_escrow(&rate_id).status, EscrowStatus::Disputed);
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 585);
+
+    env.ledger().with_mut(|l| l.sequence_number = 600);
+    client.resolve_dispute(&rate_id, &admin, &10_000, &0);
+    assert_eq!(client.get_escrow_checkpoint(&rate_id), 600);
+
+    // 8. batch_create_escrows (700) and batch_release (750)
+    env.ledger().with_mut(|l| l.sequence_number = 700);
+    let b_ids = client.batch_create_escrows(&vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 2_000, 1),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 3_000, 2),
+    ]);
+    for id in b_ids.iter() {
+        assert_eq!(client.get_escrow_checkpoint(&id), 700);
+    }
+    env.ledger().with_mut(|l| l.sequence_number = 750);
+    client.batch_release(&b_ids);
+    for id in b_ids.iter() {
+        assert_eq!(client.get_escrow_checkpoint(&id), 750);
+    }
+
+    // 9. Realistic mainnet-scale ledger sequence numbers (50_000_000 -> 50_012_345).
+    let high_env = Env::default();
+    high_env.mock_all_auths();
+    high_env
+        .ledger()
+        .with_mut(|l| l.sequence_number = 50_000_000);
+    let (h_client, _, h_admin, h_treasury, h_payer, h_ben, h_anchor, h_token, _) =
+        setup_test_env(&high_env, 10_000);
+    h_client.init(&h_admin, &h_treasury, &0);
+    let high_id = h_client.create_escrow(
+        &h_payer,
+        &h_ben,
+        &h_token.address,
+        &1_000,
+        &BytesN::from_array(&high_env, &[0x69u8; 32]),
+        &100,
+    );
+    assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_000_000);
+    high_env
+        .ledger()
+        .with_mut(|l| l.sequence_number = 50_012_345);
+    h_client.release_to_anchor(&high_id, &h_payer, &h_anchor);
+    assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_012_345);
+}
