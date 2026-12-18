@@ -5459,3 +5459,354 @@ fn test_gas_benchmark_batch_vs_sequential_create_and_release() {
     ];
     print_gas_table("Batch vs Sequential Gas Benchmark (N = 10)", &samples);
 }
+
+// ── Issue #56: Comprehensive contract event indexing schema ──────────────────
+
+struct IndexedEscrowEvent {
+    action: Symbol,
+    escrow_id: u64,
+    token: Address,
+    amount: i128,
+    payer: Address,
+    counterparty: Address,
+    profile_hash: BytesN<32>,
+}
+
+/// Extracts and validates every standardized `("Escrow", action, escrow_id, token, amount)`
+/// contract event emitted by `contract_id` in the most recent invocation.
+fn find_indexed_escrow_events(
+    env: &Env,
+    contract_id: &Address,
+) -> std::vec::Vec<IndexedEscrowEvent> {
+    let ns = Symbol::new(env, EVENT_NAMESPACE_ESCROW);
+    let mut results = std::vec::Vec::new();
+    for (addr, topics, data) in env.events().all().iter() {
+        if addr != *contract_id || topics.is_empty() {
+            continue;
+        }
+        let first = topics.get(0).unwrap();
+        if Symbol::try_from_val(env, &first) != Ok(ns.clone()) {
+            continue;
+        }
+        // Assert exact 5-element Soroban SDK v22 compliant topic layout:
+        // [Symbol("Escrow"), Symbol(action), u64, Address, i128]
+        assert_eq!(
+            topics.len(),
+            5,
+            "standardized Escrow event must have exactly 5 indexed topics"
+        );
+        let action = Symbol::try_from_val(env, &topics.get(1).unwrap())
+            .expect("topic[1] must be an action Symbol");
+        let escrow_id = u64::try_from_val(env, &topics.get(2).unwrap())
+            .expect("topic[2] must be escrow_id u64");
+        let token = Address::try_from_val(env, &topics.get(3).unwrap())
+            .expect("topic[3] must be token Address");
+        let amount =
+            i128::try_from_val(env, &topics.get(4).unwrap()).expect("topic[4] must be amount i128");
+        let (payer, counterparty, profile_hash): (Address, Address, BytesN<32>) =
+            <(Address, Address, BytesN<32>)>::try_from_val(env, &data)
+                .expect("data payload must decode to (payer, counterparty, profile_hash)");
+
+        results.push(IndexedEscrowEvent {
+            action,
+            escrow_id,
+            token,
+            amount,
+            payer,
+            counterparty,
+            profile_hash,
+        });
+    }
+    results
+}
+
+#[test]
+fn test_indexed_event_schema_core_lifecycle_actions() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+    env.ledger().with_mut(|l| l.timestamp = 1_000);
+
+    let profile = BytesN::from_array(&env, &[0x56u8; 32]);
+
+    // 1. created
+    let id1 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &500,
+    );
+    let created = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].action, Symbol::new(&env, EVENT_ACTION_CREATED));
+    assert_eq!(created[0].escrow_id, id1);
+    assert_eq!(created[0].token, token_client.address);
+    assert_eq!(created[0].amount, 10_000);
+    assert_eq!(created[0].payer, payer);
+    assert_eq!(created[0].counterparty, beneficiary);
+    assert_eq!(created[0].profile_hash, profile);
+
+    // 2. released (release_to_anchor with 2% fee -> 9_800 payout)
+    client.release_to_anchor(&id1, &payer, &anchor);
+    let released = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(released[0].escrow_id, id1);
+    assert_eq!(released[0].token, token_client.address);
+    assert_eq!(released[0].amount, 9_800);
+    assert_eq!(released[0].payer, payer);
+    assert_eq!(released[0].counterparty, anchor);
+    assert_eq!(released[0].profile_hash, profile);
+
+    // 3. refunded (refund after unlock)
+    let id2 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &100,
+    );
+    env.ledger().with_mut(|l| l.timestamp = 1_200);
+    client.refund(&id2);
+    let refunded = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(refunded.len(), 1);
+    assert_eq!(refunded[0].action, Symbol::new(&env, EVENT_ACTION_REFUNDED));
+    assert_eq!(refunded[0].escrow_id, id2);
+    assert_eq!(refunded[0].token, token_client.address);
+    assert_eq!(refunded[0].amount, 5_000);
+    assert_eq!(refunded[0].payer, payer);
+    assert_eq!(refunded[0].counterparty, beneficiary);
+    assert_eq!(refunded[0].profile_hash, profile);
+
+    // 4. disputed (arbiter resolve_dispute)
+    let id3 = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &8_000,
+        &profile,
+        &500,
+    );
+    client.resolve_dispute(&id3, &admin, &4_000, &6_000);
+    let disputed = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(disputed.len(), 1);
+    assert_eq!(disputed[0].action, Symbol::new(&env, EVENT_ACTION_DISPUTED));
+    assert_eq!(disputed[0].escrow_id, id3);
+    assert_eq!(disputed[0].token, token_client.address);
+    assert_eq!(disputed[0].amount, 8_000);
+    assert_eq!(disputed[0].payer, payer);
+    assert_eq!(disputed[0].counterparty, beneficiary);
+    assert_eq!(disputed[0].profile_hash, profile);
+}
+
+#[test]
+fn test_indexed_event_schema_extended_lifecycle_paths() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 200_000);
+    client.init(&admin, &treasury, &100); // 1% fee
+    env.ledger().with_mut(|l| l.timestamp = 10_000);
+
+    let profile = BytesN::from_array(&env, &[0x61u8; 32]);
+
+    // 1. cancel_escrow -> action "refunded" with net refund amount.
+    let cancel_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 1_000, // max 10%
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    env.ledger().with_mut(|l| l.timestamp = 10_500); // 50% elapsed -> 5% penalty = 500, refund = 9_500
+    client.cancel_escrow(&cancel_id, &payer);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_REFUNDED));
+    assert_eq!(ev[0].escrow_id, cancel_id);
+    assert_eq!(ev[0].token, token_client.address);
+    assert_eq!(ev[0].amount, 9_500);
+
+    // 2. release_split -> action "released" with net distributable amount.
+    let split_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+    );
+    let leg_a = Address::generate(&env);
+    let leg_b = Address::generate(&env);
+    client.release_split(
+        &split_id,
+        &payer,
+        &vec![
+            &env,
+            commitment(&env, &leg_a, 5_000, 0x01),
+            commitment(&env, &leg_b, 4_900, 0x02),
+        ],
+    );
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, split_id);
+    assert_eq!(ev[0].amount, 9_900);
+
+    // 3. accept_settlement -> action "released".
+    let settle_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &6_000,
+        &profile,
+        &1_000,
+    );
+    client.propose_settlement(&settle_id, &5_000);
+    client.accept_settlement(&settle_id);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, settle_id);
+    assert_eq!(ev[0].amount, 6_000);
+
+    // 4. release_with_preimage (HTLC) -> action "released".
+    let preimage = Bytes::from_slice(&env, b"secret-preimage-56");
+    let hashlock: BytesN<32> = env.crypto().sha256(&preimage).into();
+    let htlc_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock),
+        secondary_beneficiary: None,
+    });
+    client.release_with_preimage(&htlc_id, &preimage);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, htlc_id);
+    assert_eq!(ev[0].amount, 9_900);
+
+    // 5. redirect_disbursement (secondary fallback) -> action "released" with fallback address.
+    let fallback = Address::generate(&env);
+    let fb_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: Some(fallback.clone()),
+    });
+    client.redirect_disbursement(&fb_id, &payer);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+    assert_eq!(ev[0].escrow_id, fb_id);
+    assert_eq!(ev[0].amount, 9_900);
+    assert_eq!(ev[0].counterparty, fallback);
+
+    // 6. Rate oracle deviation -> action "disputed".
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle_id, 2_000);
+    client.configure_rate_oracle(&admin, &oracle_id, &100); // 1% max deviation
+    let rate_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 7_000,
+        profile_hash: profile.clone(),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: Some(1_000),
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    client.release_to_anchor(&rate_id, &payer, &anchor);
+    let ev = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(ev.len(), 1);
+    assert_eq!(ev[0].action, Symbol::new(&env, EVENT_ACTION_DISPUTED));
+    assert_eq!(ev[0].escrow_id, rate_id);
+    assert_eq!(ev[0].token, token_client.address);
+    assert_eq!(ev[0].amount, 7_000);
+}
+
+#[test]
+fn test_indexed_event_schema_batch_and_sdk_v22_compliance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_client, _) =
+        setup_test_env(&env, 100_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+
+    // Batch create emits one standardized ("Escrow", "created", id, token, amount) per escrow.
+    let items = vec![
+        &env,
+        make_batch_init_param(&env, &payer, &b1, &token_client.address, 2_000, 1),
+        make_batch_init_param(&env, &payer, &b2, &token_client.address, 4_000, 2),
+        make_batch_init_param(&env, &payer, &b3, &token_client.address, 6_000, 3),
+    ];
+    let ids = client.batch_create_escrows(&items);
+    let created = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(created.len(), 3);
+    let expected_amounts = [2_000i128, 4_000, 6_000];
+    let expected_bens = [b1.clone(), b2.clone(), b3.clone()];
+    for i in 0..3 {
+        assert_eq!(created[i].action, Symbol::new(&env, EVENT_ACTION_CREATED));
+        assert_eq!(created[i].escrow_id, ids.get(i as u32).unwrap());
+        assert_eq!(created[i].token, token_client.address);
+        assert_eq!(created[i].amount, expected_amounts[i]);
+        assert_eq!(created[i].counterparty, expected_bens[i]);
+    }
+
+    // Batch release emits one standardized ("Escrow", "released", id, token, payout) per escrow.
+    client.batch_release(&ids);
+    let released = find_indexed_escrow_events(&env, &contract_id);
+    assert_eq!(released.len(), 3);
+    let expected_payouts = [1_960i128, 3_920, 5_880]; // 2% fee deducted
+    for i in 0..3 {
+        assert_eq!(released[i].action, Symbol::new(&env, EVENT_ACTION_RELEASED));
+        assert_eq!(released[i].escrow_id, ids.get(i as u32).unwrap());
+        assert_eq!(released[i].token, token_client.address);
+        assert_eq!(released[i].amount, expected_payouts[i]);
+        assert_eq!(released[i].counterparty, expected_bens[i]);
+    }
+
+    // Failed/reverted operation emits zero standardized Escrow events.
+    let res = client.try_create_escrow(
+        &payer,
+        &b1,
+        &token_client.address,
+        &0,
+        &BytesN::from_array(&env, &[0u8; 32]),
+        &100,
+    );
+    assert_eq!(res, Err(Ok(EscrowError::ZeroAmount)));
+    assert!(find_indexed_escrow_events(&env, &contract_id).is_empty());
+}

@@ -14,7 +14,7 @@ use crate::types::{
 };
 use soroban_sdk::{
     contract, contractclient, contractimpl, symbol_short, token, xdr::ToXdr, Address, Bytes,
-    BytesN, Env, Symbol, Vec,
+    BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
 const BPS_DIVISOR: i128 = 10_000;
@@ -70,6 +70,17 @@ pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
 /// or `batch_release` / `batch_release_to_anchor` invocation, keeping ledger
 /// footprint and CPU/memory costs well within Soroban transaction limits.
 pub const MAX_BATCH_SIZE: u32 = 20;
+
+/// Canonical namespace topic for standardized indexed escrow lifecycle events (Issue 56).
+pub const EVENT_NAMESPACE_ESCROW: &str = "Escrow";
+/// Standardized action topic for escrow creation events.
+pub const EVENT_ACTION_CREATED: &str = "created";
+/// Standardized action topic for escrow release/disbursement events.
+pub const EVENT_ACTION_RELEASED: &str = "released";
+/// Standardized action topic for escrow refund/cancellation events.
+pub const EVENT_ACTION_REFUNDED: &str = "refunded";
+/// Standardized action topic for escrow dispute and resolution events.
+pub const EVENT_ACTION_DISPUTED: &str = "disputed";
 
 #[contractclient(name = "RateOracleClient")]
 pub trait RateOracle {
@@ -193,6 +204,35 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Emits a standardized Soroban SDK v22 indexed contract event for escrow
+    /// lifecycle transitions to support uniform downstream ingestion.
+    ///
+    /// Topic array: `[Symbol("Escrow"), Symbol(action), escrow_id: u64, token: Address, amount: i128]`
+    /// Data payload: `(payer: Address, counterparty: Address, profile_hash: BytesN<32>)`
+    #[allow(clippy::too_many_arguments)]
+    fn emit_escrow_event(
+        env: &Env,
+        action: &str,
+        escrow_id: u64,
+        token: &Address,
+        amount: i128,
+        payer: &Address,
+        counterparty: &Address,
+        profile_hash: &BytesN<32>,
+    ) {
+        let mut topics: Vec<Val> = Vec::new(env);
+        topics.push_back(Symbol::new(env, EVENT_NAMESPACE_ESCROW).into_val(env));
+        topics.push_back(Symbol::new(env, action).into_val(env));
+        topics.push_back(escrow_id.into_val(env));
+        topics.push_back(token.clone().into_val(env));
+        topics.push_back(amount.into_val(env));
+
+        env.events().publish(
+            topics,
+            (payer.clone(), counterparty.clone(), profile_hash.clone()),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn create_escrow_internal(
         env: Env,
@@ -288,8 +328,8 @@ impl EscrowGate {
 
         let record = EscrowRecord {
             payer: payer.clone(),
-            beneficiary,
-            token,
+            beneficiary: beneficiary.clone(),
+            token: token.clone(),
             amount,
             profile_hash: profile_hash.clone(),
             status: EscrowStatus::Funded,
@@ -324,7 +364,17 @@ impl EscrowGate {
 
         env.events().publish(
             (symbol_short!("created"), counter),
-            (payer, amount, profile_hash),
+            (payer.clone(), amount, profile_hash.clone()),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_CREATED,
+            counter,
+            &token,
+            amount,
+            &payer,
+            &beneficiary,
+            &profile_hash,
         );
 
         Ok(counter)
@@ -463,8 +513,20 @@ impl EscrowGate {
                 env.storage()
                     .persistent()
                     .set(&DataKey::RateDispute(escrow_id), &true);
-                env.events()
-                    .publish((rate_dispute_topic.clone(), escrow_id), record.profile_hash);
+                env.events().publish(
+                    (rate_dispute_topic.clone(), escrow_id),
+                    record.profile_hash.clone(),
+                );
+                Self::emit_escrow_event(
+                    &env,
+                    EVENT_ACTION_DISPUTED,
+                    escrow_id,
+                    &record.token,
+                    record.amount,
+                    &record.payer,
+                    &record.beneficiary,
+                    &record.profile_hash,
+                );
                 continue;
             }
 
@@ -519,8 +581,8 @@ impl EscrowGate {
                     )?;
                 }
             }
+            let recipient = anchor_override.as_ref().unwrap_or(&record.beneficiary);
             if payout_amount > 0 {
-                let recipient = anchor_override.as_ref().unwrap_or(&record.beneficiary);
                 Self::accumulate_transfer(&mut transfers, &record.token, recipient, payout_amount)?;
             }
 
@@ -534,7 +596,17 @@ impl EscrowGate {
 
             env.events().publish(
                 (disbursed_topic.clone(), escrow_id),
-                (record.profile_hash, payout_amount),
+                (record.profile_hash.clone(), payout_amount),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_RELEASED,
+                escrow_id,
+                &record.token,
+                payout_amount,
+                &record.payer,
+                recipient,
+                &record.profile_hash,
             );
             released_count += 1;
         }
@@ -822,6 +894,16 @@ impl EscrowGate {
             (Symbol::new(&env, "cancelled"), escrow_id),
             (penalty, refund),
         );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_REFUNDED,
+            escrow_id,
+            &record.token,
+            refund,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
         Ok(())
     }
 
@@ -1044,7 +1126,17 @@ impl EscrowGate {
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -1120,7 +1212,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "disbursed"), escrow_id),
-            (record.profile_hash, payout_amount),
+            (record.profile_hash.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &anchor_disbursement_address,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -1213,7 +1315,17 @@ impl EscrowGate {
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -1273,7 +1385,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "disbursed"), escrow_id),
-            (record.profile_hash, distributable),
+            (record.profile_hash.clone(), distributable),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            distributable,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -1358,6 +1480,16 @@ impl EscrowGate {
 
         env.events()
             .publish((Symbol::new(&env, "refunded"), escrow_id), available_amount);
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_REFUNDED,
+            escrow_id,
+            &record.token,
+            available_amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
 
         Ok(())
     }
@@ -2002,6 +2134,16 @@ impl EscrowGate {
             (Symbol::new(&env, "dispute_resolved"), escrow_id),
             (payer_amount, beneficiary_amount),
         );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_DISPUTED,
+            escrow_id,
+            &record.token,
+            record.amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
 
         Ok(())
     }
@@ -2209,6 +2351,16 @@ impl EscrowGate {
             (Symbol::new(&env, "settlement_accepted"), escrow_id),
             (payer_amount, beneficiary_amount),
         );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            distributable,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
+        );
 
         Ok(())
     }
@@ -2330,7 +2482,17 @@ impl EscrowGate {
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -2411,7 +2573,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "preimage_released"), escrow_id),
-            (record.beneficiary, payout_amount),
+            (record.beneficiary.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &record.beneficiary,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -2520,7 +2692,17 @@ impl EscrowGate {
                 .set(&DataKey::RateDispute(escrow_id), &true);
             env.events().publish(
                 (Symbol::new(&env, "rate_dispute"), escrow_id),
-                record.profile_hash,
+                record.profile_hash.clone(),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_DISPUTED,
+                escrow_id,
+                &record.token,
+                record.amount,
+                &record.payer,
+                &record.beneficiary,
+                &record.profile_hash,
             );
             return Ok(());
         }
@@ -2597,7 +2779,17 @@ impl EscrowGate {
 
         env.events().publish(
             (Symbol::new(&env, "fallback_disbursed"), escrow_id),
-            (fallback, payout_amount),
+            (fallback.clone(), payout_amount),
+        );
+        Self::emit_escrow_event(
+            &env,
+            EVENT_ACTION_RELEASED,
+            escrow_id,
+            &record.token,
+            payout_amount,
+            &record.payer,
+            &fallback,
+            &record.profile_hash,
         );
 
         Ok(())
@@ -3554,8 +3746,8 @@ impl EscrowGate {
 
             let record = EscrowRecord {
                 payer: item.payer.clone(),
-                beneficiary: item.beneficiary,
-                token: item.token,
+                beneficiary: item.beneficiary.clone(),
+                token: item.token.clone(),
                 amount: item.amount,
                 profile_hash: item.profile_hash.clone(),
                 status: EscrowStatus::Funded,
@@ -3610,7 +3802,17 @@ impl EscrowGate {
 
             env.events().publish(
                 (symbol_short!("created"), counter),
-                (item.payer, item.amount, item.profile_hash),
+                (item.payer.clone(), item.amount, item.profile_hash.clone()),
+            );
+            Self::emit_escrow_event(
+                &env,
+                EVENT_ACTION_CREATED,
+                counter,
+                &item.token,
+                item.amount,
+                &item.payer,
+                &item.beneficiary,
+                &item.profile_hash,
             );
             created_ids.push_back(counter);
         }
