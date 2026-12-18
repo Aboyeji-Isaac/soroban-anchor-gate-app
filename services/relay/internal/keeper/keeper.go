@@ -32,6 +32,8 @@ type Keeper struct {
 	metrics                *telemetry.Metrics
 	tracer                 trace.Tracer
 	shutdown               chan struct{}
+	now                    func() time.Time
+	decodePayload          func(eventID string) (*eventPayloadDetails, error)
 }
 
 // Signer defines the interface for signing Soroban transactions.
@@ -65,6 +67,8 @@ func NewKeeper(rpcURL, contractID string, eventStore store.IdempotencyStore, sig
 		logger:                 slog.New(slog.NewJSONHandler(os.Stderr, nil)),
 		metrics:                telemetry.NewMetrics(),
 		tracer:                 otel.Tracer("soroban-anchor-gate/keeper"),
+		now:                    time.Now,
+		decodePayload:          decodeEventPayload,
 	}
 
 	for _, opt := range options {
@@ -149,14 +153,22 @@ func (k *Keeper) Cycle(ctx context.Context) error {
 func (k *Keeper) queryExpiredEscrows(ctx context.Context) ([]EscrowState, error) {
 	var expired []EscrowState
 	allEvents := k.eventStore.ListAll()
-	now := time.Now().Unix()
+	nowFn := k.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	decodeFn := k.decodePayload
+	if decodeFn == nil {
+		decodeFn = decodeEventPayload
+	}
+	now := nowFn().Unix()
 
 	for _, event := range allEvents {
 		if event.State != store.StateObserved {
 			continue
 		}
 		// Decode event payload to get unlock time
-		payload, err := decodeEventPayload(event.EventID)
+		payload, err := decodeFn(event.EventID)
 		if err != nil {
 			continue
 		}
