@@ -4046,3 +4046,757 @@ fn test_anchor_stake_cross_token_drain_and_slash_guards_blocked() {
     assert_eq!(returned, 2_000);
     assert_eq!(fake_token.balance(&anchor), 5_000);
 }
+
+// ── Issue #54: Merkle-proof membership for restricted beneficiary whitelists ──
+
+/// Off-chain SHA-256 sorted-pair helper mirroring the contract's internal hashing rule.
+fn test_hash_merkle_pair(env: &Env, a: &BytesN<32>, b: &BytesN<32>) -> BytesN<32> {
+    let a_arr = a.to_array();
+    let b_arr = b.to_array();
+    let mut combined = [0u8; 64];
+    if a_arr <= b_arr {
+        combined[..32].copy_from_slice(&a_arr);
+        combined[32..].copy_from_slice(&b_arr);
+    } else {
+        combined[..32].copy_from_slice(&b_arr);
+        combined[32..].copy_from_slice(&a_arr);
+    }
+    env.crypto()
+        .sha256(&Bytes::from_array(env, &combined))
+        .into()
+}
+
+/// Builds a binary SHA-256 sorted-pair Merkle tree from `leaves` (promoting a lone
+/// trailing node at odd levels) and returns `(root, proof)` for `leaf_index`.
+fn build_merkle_tree_and_proof(
+    env: &Env,
+    leaves: &[BytesN<32>],
+    leaf_index: usize,
+) -> (BytesN<32>, Vec<BytesN<32>>) {
+    assert!(!leaves.is_empty(), "Merkle tree requires at least one leaf");
+    assert!(leaf_index < leaves.len(), "leaf_index out of bounds");
+
+    let mut level: std::vec::Vec<BytesN<32>> = leaves.to_vec();
+    let mut idx = leaf_index;
+    let mut proof: Vec<BytesN<32>> = Vec::new(env);
+
+    while level.len() > 1 {
+        let mut next_level: std::vec::Vec<BytesN<32>> = std::vec::Vec::new();
+        let mut i = 0;
+        while i < level.len() {
+            if i + 1 < level.len() {
+                if i == idx {
+                    proof.push_back(level[i + 1].clone());
+                } else if i + 1 == idx {
+                    proof.push_back(level[i].clone());
+                }
+                next_level.push(test_hash_merkle_pair(env, &level[i], &level[i + 1]));
+                i += 2;
+            } else {
+                // Odd trailing node promoted directly to the next level.
+                next_level.push(level[i].clone());
+                i += 1;
+            }
+        }
+        idx /= 2;
+        level = next_level;
+    }
+
+    (level[0].clone(), proof)
+}
+
+#[test]
+fn test_merkle_proof_deterministic_sha256_test_vectors() {
+    let env = Env::default();
+    let (client, _, _, _, _, _, _, _, _) = setup_test_env(&env, 0);
+
+    // Independently computed SHA-256 test vectors for:
+    //   L0 = sha256("beneficiary:alice")
+    //   L1 = sha256("beneficiary:bob")
+    //   L2 = sha256("beneficiary:carol")
+    //   L3 = sha256("beneficiary:dave")
+    //   H01 = sha256(min(L0, L1) || max(L0, L1))
+    //   H23 = sha256(min(L2, L3) || max(L2, L3))
+    //   ROOT = sha256(min(H01, H23) || max(H01, H23))  (note H23 < H01)
+    let expected_l0 = BytesN::from_array(
+        &env,
+        &[
+            0x77, 0x9b, 0x42, 0xf7, 0x5a, 0x14, 0x7d, 0x8b, 0x9b, 0xef, 0x20, 0xdb, 0xce, 0xcd,
+            0x5f, 0x93, 0x47, 0x6b, 0xda, 0xda, 0x9d, 0x93, 0xfc, 0x84, 0xb3, 0x70, 0x92, 0x8b,
+            0xf7, 0xf5, 0x7c, 0xc7,
+        ],
+    );
+    let expected_l1 = BytesN::from_array(
+        &env,
+        &[
+            0x7e, 0xeb, 0x28, 0x84, 0x8e, 0x54, 0xdc, 0xe7, 0x16, 0xda, 0xe7, 0xd3, 0x04, 0x60,
+            0x93, 0x65, 0xe6, 0x7c, 0x3a, 0x61, 0x69, 0x3a, 0xfa, 0xb8, 0x27, 0x80, 0xab, 0x52,
+            0x3d, 0x9f, 0x68, 0x35,
+        ],
+    );
+    let expected_l2 = BytesN::from_array(
+        &env,
+        &[
+            0x06, 0x21, 0x5c, 0xf9, 0x32, 0x80, 0xaa, 0x8e, 0x0a, 0xa0, 0x1d, 0x07, 0x10, 0xf4,
+            0x16, 0x6f, 0x98, 0x62, 0x6e, 0xcf, 0x1e, 0xb8, 0x4c, 0xd7, 0x0d, 0x76, 0xe0, 0x0d,
+            0x3d, 0x03, 0x8b, 0x2e,
+        ],
+    );
+    let expected_l3 = BytesN::from_array(
+        &env,
+        &[
+            0x8e, 0x7d, 0xe2, 0x07, 0x32, 0x64, 0x32, 0xc1, 0x56, 0x1a, 0x60, 0x99, 0x5a, 0x2d,
+            0x85, 0x59, 0x07, 0x4f, 0xc3, 0xad, 0xe2, 0xd4, 0xad, 0xd2, 0x1d, 0x9a, 0x76, 0xc0,
+            0x39, 0xe4, 0x51, 0xcc,
+        ],
+    );
+    let expected_h01 = BytesN::from_array(
+        &env,
+        &[
+            0xf8, 0x7b, 0x22, 0x3f, 0x59, 0x52, 0x6d, 0x83, 0x0c, 0x44, 0xe6, 0x4f, 0x04, 0x61,
+            0x1e, 0x29, 0x9e, 0x51, 0x68, 0x7f, 0x80, 0x33, 0x4d, 0x04, 0x30, 0x46, 0x92, 0xf6,
+            0x83, 0x93, 0xee, 0x7c,
+        ],
+    );
+    let expected_h23 = BytesN::from_array(
+        &env,
+        &[
+            0x87, 0x07, 0x00, 0xd8, 0x97, 0x89, 0xd2, 0xa6, 0x3b, 0x67, 0xf3, 0xb6, 0xf0, 0xe0,
+            0x57, 0x33, 0x02, 0xbd, 0xe7, 0xbb, 0x15, 0x58, 0x50, 0x84, 0x58, 0xf3, 0x6f, 0x59,
+            0x39, 0x26, 0x1c, 0x4c,
+        ],
+    );
+    let expected_root = BytesN::from_array(
+        &env,
+        &[
+            0x93, 0x86, 0xb2, 0x5c, 0x97, 0x83, 0x8b, 0xab, 0x65, 0x0b, 0x50, 0x07, 0x7a, 0xb5,
+            0x2f, 0x2f, 0xaa, 0x58, 0x40, 0xda, 0x37, 0x48, 0xc9, 0x4c, 0xd6, 0xd1, 0xbe, 0xed,
+            0xfc, 0x3b, 0xad, 0x31,
+        ],
+    );
+    let expected_root3 = BytesN::from_array(
+        &env,
+        &[
+            0xd6, 0x3f, 0x22, 0x65, 0x79, 0x0b, 0x92, 0x3b, 0x71, 0x88, 0x6a, 0x42, 0xef, 0x65,
+            0xd9, 0xde, 0x34, 0xcd, 0x68, 0xd1, 0x8e, 0xb1, 0x7f, 0x45, 0xe3, 0xb3, 0xef, 0xda,
+            0x24, 0x32, 0x56, 0xe4,
+        ],
+    );
+
+    // Confirm raw SHA-256 leaf generation matches the external test vectors.
+    let l0: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:alice"))
+        .into();
+    let l1: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:bob"))
+        .into();
+    let l2: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:carol"))
+        .into();
+    let l3: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"beneficiary:dave"))
+        .into();
+    assert_eq!(l0, expected_l0);
+    assert_eq!(l1, expected_l1);
+    assert_eq!(l2, expected_l2);
+    assert_eq!(l3, expected_l3);
+
+    // Verify 4-leaf balanced tree root and every leaf's proof.
+    let leaves4 = [l0.clone(), l1.clone(), l2.clone(), l3.clone()];
+    for (i, leaf) in leaves4.iter().enumerate() {
+        let (root, proof) = build_merkle_tree_and_proof(&env, &leaves4, i);
+        assert_eq!(root, expected_root);
+        assert!(client.verify_merkle_proof(leaf, &proof, &expected_root));
+    }
+
+    // Verify explicit hardcoded sibling proofs directly against the contract.
+    assert!(client.verify_merkle_proof(
+        &expected_l0,
+        &vec![&env, expected_l1.clone(), expected_h23.clone()],
+        &expected_root,
+    ));
+    assert!(client.verify_merkle_proof(
+        &expected_l3,
+        &vec![&env, expected_l2.clone(), expected_h01.clone()],
+        &expected_root,
+    ));
+
+    // Verify 3-leaf odd tree vector (L2 promoted without sibling at level 0).
+    let leaves3 = [l0.clone(), l1.clone(), l2.clone()];
+    for (i, leaf) in leaves3.iter().enumerate() {
+        let (root3, proof3) = build_merkle_tree_and_proof(&env, &leaves3, i);
+        assert_eq!(root3, expected_root3);
+        assert!(client.verify_merkle_proof(leaf, &proof3, &expected_root3));
+    }
+    assert!(client.verify_merkle_proof(&expected_l2, &vec![&env, expected_h01], &expected_root3,));
+}
+
+#[test]
+fn test_verify_merkle_proof_edge_cases_and_tampering() {
+    let env = Env::default();
+    let (client, _, _, _, _, _, _, _, _) = setup_test_env(&env, 0);
+
+    // Single-leaf tree: root == leaf with empty proof.
+    let single_leaf = BytesN::from_array(&env, &[0x42u8; 32]);
+    let other_leaf = BytesN::from_array(&env, &[0x43u8; 32]);
+    let empty_proof: Vec<BytesN<32>> = Vec::new(&env);
+    assert!(client.verify_merkle_proof(&single_leaf, &empty_proof, &single_leaf));
+    assert!(!client.verify_merkle_proof(&other_leaf, &empty_proof, &single_leaf));
+
+    // Odd & even tree sizes: 2, 3, 5, 7, 8 leaves.
+    for size in [2usize, 3, 5, 7, 8] {
+        let mut leaves = std::vec::Vec::new();
+        for i in 0..size {
+            let mut seed = [0u8; 32];
+            seed[0] = size as u8;
+            seed[31] = i as u8;
+            leaves.push(env.crypto().sha256(&Bytes::from_array(&env, &seed)).into());
+        }
+        for (i, leaf) in leaves.iter().enumerate() {
+            let (root, proof) = build_merkle_tree_and_proof(&env, &leaves, i);
+            assert!(client.verify_merkle_proof(leaf, &proof, &root));
+        }
+    }
+
+    // Build an 8-leaf tree to test tampering scenarios.
+    let leaves: std::vec::Vec<BytesN<32>> = (0u8..8)
+        .map(|i| {
+            env.crypto()
+                .sha256(&Bytes::from_array(&env, &[i; 32]))
+                .into()
+        })
+        .collect();
+    let (root, valid_proof) = build_merkle_tree_and_proof(&env, &leaves, 2);
+    assert!(client.verify_merkle_proof(&leaves[2], &valid_proof, &root));
+
+    // 1. Wrong leaf with valid proof.
+    assert!(!client.verify_merkle_proof(&leaves[3], &valid_proof, &root));
+
+    // 2. Single-bit flip in leaf.
+    let mut bad_leaf_arr = leaves[2].to_array();
+    bad_leaf_arr[0] ^= 0x01;
+    assert!(!client.verify_merkle_proof(
+        &BytesN::from_array(&env, &bad_leaf_arr),
+        &valid_proof,
+        &root
+    ));
+
+    // 3. Single-bit flip in proof sibling.
+    let mut bad_sibling_arr = valid_proof.get(0).unwrap().to_array();
+    bad_sibling_arr[15] ^= 0x80;
+    let mut tampered_proof = valid_proof.clone();
+    tampered_proof.set(0, BytesN::from_array(&env, &bad_sibling_arr));
+    assert!(!client.verify_merkle_proof(&leaves[2], &tampered_proof, &root));
+
+    // 4. Single-bit flip in root.
+    let mut bad_root_arr = root.to_array();
+    bad_root_arr[31] ^= 0x01;
+    assert!(!client.verify_merkle_proof(
+        &leaves[2],
+        &valid_proof,
+        &BytesN::from_array(&env, &bad_root_arr)
+    ));
+
+    // 5. Reversed proof order fails for multi-level trees.
+    let reversed_proof = vec![
+        &env,
+        valid_proof.get(2).unwrap(),
+        valid_proof.get(1).unwrap(),
+        valid_proof.get(0).unwrap(),
+    ];
+    assert!(!client.verify_merkle_proof(&leaves[2], &reversed_proof, &root));
+
+    // 6. Truncated proof fails.
+    let truncated_proof = vec![
+        &env,
+        valid_proof.get(0).unwrap(),
+        valid_proof.get(1).unwrap(),
+    ];
+    assert!(!client.verify_merkle_proof(&leaves[2], &truncated_proof, &root));
+
+    // 7. Extra trailing sibling fails.
+    let mut extended_proof = valid_proof.clone();
+    extended_proof.push_back(BytesN::from_array(&env, &[0xaa; 32]));
+    assert!(!client.verify_merkle_proof(&leaves[2], &extended_proof, &root));
+
+    // 8. Proof at exact MAX_MERKLE_PROOF_DEPTH (32) succeeds when matching root,
+    //    while MAX_MERKLE_PROOF_DEPTH + 1 (33) is rejected.
+    let depth_leaf = BytesN::from_array(&env, &[0x11u8; 32]);
+    let mut max_proof: Vec<BytesN<32>> = Vec::new(&env);
+    let mut computed = depth_leaf.clone();
+    for step in 0..MAX_MERKLE_PROOF_DEPTH {
+        let sibling = BytesN::from_array(&env, &[step as u8; 32]);
+        computed = test_hash_merkle_pair(&env, &computed, &sibling);
+        max_proof.push_back(sibling);
+    }
+    assert!(client.verify_merkle_proof(&depth_leaf, &max_proof, &computed));
+
+    let extra_sibling = BytesN::from_array(&env, &[0xffu8; 32]);
+    let too_deep_root = test_hash_merkle_pair(&env, &computed, &extra_sibling);
+    let mut too_deep_proof = max_proof.clone();
+    too_deep_proof.push_back(extra_sibling);
+    assert!(!client.verify_merkle_proof(&depth_leaf, &too_deep_proof, &too_deep_root));
+}
+
+#[test]
+fn test_merkle_root_storage_and_admin_authorization() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, _, _, _, token_client, _) = setup_test_env(&env, 0);
+    let rogue = Address::generate(&env);
+    let admin2 = Address::generate(&env);
+    let root_a = BytesN::from_array(&env, &[0xau8; 32]);
+    let root_b = BytesN::from_array(&env, &[0xbu8; 32]);
+
+    // Pre-init calls rejected.
+    assert_eq!(
+        client.try_set_merkle_root(&admin, &root_a),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_clear_merkle_root(&admin),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_set_corridor_merkle_root(&admin, &token_client.address, &root_a),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_clear_corridor_merkle_root(&admin, &token_client.address),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &100);
+    client.add_admin(&admin, &admin2);
+
+    // Defaults: no root set and corridor unrestricted.
+    assert_eq!(client.get_merkle_root(), None);
+    assert_eq!(client.get_corridor_merkle_root(&token_client.address), None);
+    assert!(!client.is_corridor_restricted(&token_client.address));
+
+    // Non-admin cannot set or clear roots.
+    assert_eq!(
+        client.try_set_merkle_root(&rogue, &root_a),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_merkle_root(&rogue),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_corridor_merkle_root(&rogue, &token_client.address, &root_a),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_clear_corridor_merkle_root(&rogue, &token_client.address),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Primary admin sets global root; verify instance storage entry.
+    client.set_merkle_root(&admin, &root_a);
+    assert_eq!(client.get_merkle_root(), Some(root_a.clone()));
+    assert!(client.is_corridor_restricted(&token_client.address));
+    env.as_contract(&contract_id, || {
+        let stored: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::BeneficiaryMerkleRoot);
+        assert_eq!(stored, Some(root_a.clone()));
+    });
+
+    // Secondary admin sets corridor root; verify instance storage entry.
+    client.set_corridor_merkle_root(&admin2, &token_client.address, &root_b);
+    assert_eq!(
+        client.get_corridor_merkle_root(&token_client.address),
+        Some(root_b.clone())
+    );
+    env.as_contract(&contract_id, || {
+        let stored: Option<BytesN<32>> = env
+            .storage()
+            .instance()
+            .get(&DataKey::CorridorMerkleRoot(token_client.address.clone()));
+        assert_eq!(stored, Some(root_b.clone()));
+    });
+
+    // Clear both roots and verify state returns to unrestricted.
+    client.clear_corridor_merkle_root(&admin, &token_client.address);
+    assert_eq!(client.get_corridor_merkle_root(&token_client.address), None);
+    assert!(client.is_corridor_restricted(&token_client.address)); // global still set
+
+    client.clear_merkle_root(&admin2);
+    assert_eq!(client.get_merkle_root(), None);
+    assert!(!client.is_corridor_restricted(&token_client.address));
+}
+
+#[test]
+fn test_create_escrow_restricted_corridor_merkle_enforcement() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, _, _, token_a, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &100);
+
+    // Second unrestricted token corridor.
+    let token_b_admin = Address::generate(&env);
+    let token_b_contract = env.register_stellar_asset_contract_v2(token_b_admin);
+    let token_b = TokenClient::new(&env, &token_b_contract.address());
+    StellarAssetClient::new(&env, &token_b_contract.address()).mint(&payer, &50_000);
+
+    // Generate 4 whitelisted beneficiaries and 1 non-whitelisted beneficiary.
+    let b0 = Address::generate(&env);
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    let leaves = [
+        client.compute_beneficiary_leaf(&b0),
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (corridor_root, proof_b0) = build_merkle_tree_and_proof(&env, &leaves, 0);
+    let (_, proof_b1) = build_merkle_tree_and_proof(&env, &leaves, 1);
+    let (_, proof_b2) = build_merkle_tree_and_proof(&env, &leaves, 2);
+    let (_, proof_b3) = build_merkle_tree_and_proof(&env, &leaves, 3);
+
+    // Restrict token_a corridor while keeping token_b unrestricted.
+    client.set_corridor_merkle_root(&admin, &token_a.address, &corridor_root);
+    assert!(client.is_corridor_restricted(&token_a.address));
+    assert!(!client.is_corridor_restricted(&token_b.address));
+
+    let profile = BytesN::from_array(&env, &[0x54; 32]);
+
+    // Legacy create_escrow without proof MUST fail on restricted corridor without side effects.
+    assert_eq!(
+        client.try_create_escrow(&payer, &b0, &token_a.address, &1_000, &profile, &600),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_counter(), 0);
+    assert_eq!(token_a.balance(&payer), 50_000);
+    assert_eq!(token_a.balance(&contract_id), 0);
+    assert_eq!(client.get_token_hourly_volume(&token_a.address), 0);
+
+    // create_escrow_with_params without proof MUST also fail on restricted corridor.
+    let params = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: b0.clone(),
+        token: token_a.address.clone(),
+        amount: 1_000,
+        profile_hash: profile.clone(),
+        lock_duration: 600,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    };
+    assert_eq!(
+        client.try_create_escrow_with_params(&params),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Unrestricted corridor token_b still allows legacy create_escrow for any beneficiary.
+    let unrestricted_id =
+        client.create_escrow(&payer, &outsider, &token_b.address, &1_000, &profile, &600);
+    assert_eq!(unrestricted_id, 1);
+
+    // Non-whitelisted outsider rejected even when presenting a valid proof for b0.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &outsider,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &proof_b0,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Whitelisted b0 rejected when presenting b1's proof or an empty proof.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b0,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &proof_b1,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b0,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &600,
+            &Vec::new(&env),
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // View helper accurately reflects membership.
+    assert!(client.verify_beneficiary_membership(&token_a.address, &b0, &proof_b0));
+    assert!(!client.verify_beneficiary_membership(&token_a.address, &outsider, &proof_b0));
+    assert!(client.verify_beneficiary_membership(&token_b.address, &outsider, &Vec::new(&env)));
+
+    // All 4 whitelisted beneficiaries succeed with their matching Merkle proofs.
+    for (beneficiary, proof) in [
+        (&b0, &proof_b0),
+        (&b1, &proof_b1),
+        (&b2, &proof_b2),
+        (&b3, &proof_b3),
+    ] {
+        let escrow_id = client.create_escrow_with_proof(
+            &payer,
+            beneficiary,
+            &token_a.address,
+            &2_000,
+            &profile,
+            &600,
+            proof,
+        );
+        let record = client.get_escrow(&escrow_id);
+        assert_eq!(record.beneficiary, *beneficiary);
+        assert_eq!(record.amount, 2_000);
+        assert_eq!(record.status, EscrowStatus::Funded);
+    }
+    assert_eq!(token_a.balance(&contract_id), 8_000);
+
+    // Clearing the corridor root lifts the restriction for legacy create_escrow.
+    client.clear_corridor_merkle_root(&admin, &token_a.address);
+    let post_clear_id =
+        client.create_escrow(&payer, &outsider, &token_a.address, &1_000, &profile, &600);
+    assert_eq!(post_clear_id, 6);
+}
+
+#[test]
+fn test_global_merkle_root_and_corridor_override() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, token_a, _) = setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &0);
+
+    let token_b_admin = Address::generate(&env);
+    let token_b_contract = env.register_stellar_asset_contract_v2(token_b_admin);
+    let token_b = TokenClient::new(&env, &token_b_contract.address());
+    StellarAssetClient::new(&env, &token_b_contract.address()).mint(&payer, &50_000);
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let b4 = Address::generate(&env);
+
+    let global_leaves = [
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+    ];
+    let (global_root, global_proof_b1) = build_merkle_tree_and_proof(&env, &global_leaves, 0);
+
+    let corridor_leaves = [
+        client.compute_beneficiary_leaf(&b3),
+        client.compute_beneficiary_leaf(&b4),
+    ];
+    let (corridor_root, corridor_proof_b3) = build_merkle_tree_and_proof(&env, &corridor_leaves, 0);
+
+    let profile = BytesN::from_array(&env, &[0x77; 32]);
+
+    // Global root applies across both corridors.
+    client.set_merkle_root(&admin, &global_root);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Corridor-specific root on token_b overrides global root for token_b only.
+    client.set_corridor_merkle_root(&admin, &token_b.address, &corridor_root);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        )
+        .is_ok());
+    // Global member b1 is no longer valid on token_b while corridor override is active.
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    // token_a still uses the global root.
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_a.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+
+    // Clearing corridor override restores fallback to the global root on token_b.
+    client.clear_corridor_merkle_root(&admin, &token_b.address);
+    assert!(client
+        .try_create_escrow_with_proof(
+            &payer,
+            &b1,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &global_proof_b1,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow_with_proof(
+            &payer,
+            &b3,
+            &token_b.address,
+            &1_000,
+            &profile,
+            &300,
+            &corridor_proof_b3,
+        ),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+#[test]
+fn test_release_to_anchor_with_proof_and_root_rotation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, anchor, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &200); // 2% fee
+
+    let b1 = Address::generate(&env);
+    let b2 = Address::generate(&env);
+    let b3 = Address::generate(&env);
+    let profile = BytesN::from_array(&env, &[0x88; 32]);
+
+    // Root v1 includes [b1, b2, b3].
+    let leaves_v1 = [
+        client.compute_beneficiary_leaf(&b1),
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (root_v1, proof_v1_b1) = build_merkle_tree_and_proof(&env, &leaves_v1, 0);
+    let (_, proof_v1_b2) = build_merkle_tree_and_proof(&env, &leaves_v1, 1);
+
+    client.set_corridor_merkle_root(&admin, &token_client.address, &root_v1);
+
+    // Escrow 1: created & released under Root v1.
+    let escrow_1 = client.create_escrow_with_proof(
+        &payer,
+        &b1,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &1_000,
+        &proof_v1_b1,
+    );
+    client.release_to_anchor_with_proof(&escrow_1, &payer, &anchor, &proof_v1_b1);
+    assert_eq!(client.get_escrow(&escrow_1).status, EscrowStatus::Disbursed);
+    assert_eq!(token_client.balance(&anchor), 9_800);
+    assert_eq!(token_client.balance(&treasury), 200);
+
+    // Escrow 2 (b1) and Escrow 3 (b2) created under Root v1.
+    let escrow_2 = client.create_escrow_with_proof(
+        &payer,
+        &b1,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+        &proof_v1_b1,
+    );
+    let escrow_3 = client.create_escrow_with_proof(
+        &payer,
+        &b2,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+        &proof_v1_b2,
+    );
+
+    // Admin rotates corridor root to Root v2 = [b2, b3] (revoking b1).
+    let leaves_v2 = [
+        client.compute_beneficiary_leaf(&b2),
+        client.compute_beneficiary_leaf(&b3),
+    ];
+    let (root_v2, proof_v2_b2) = build_merkle_tree_and_proof(&env, &leaves_v2, 0);
+    client.set_corridor_merkle_root(&admin, &token_client.address, &root_v2);
+
+    // Release with revoked beneficiary b1's stale proof fails; escrow stays Funded.
+    assert_eq!(
+        client.try_release_to_anchor_with_proof(&escrow_2, &payer, &anchor, &proof_v1_b1),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_escrow(&escrow_2).status, EscrowStatus::Funded);
+
+    // Non-existent escrow returns EscrowNotFound.
+    assert_eq!(
+        client.try_release_to_anchor_with_proof(&999, &payer, &anchor, &proof_v2_b2),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+
+    // Release for still-whitelisted b2 succeeds with updated Root v2 proof.
+    client.release_to_anchor_with_proof(&escrow_3, &payer, &anchor, &proof_v2_b2);
+    assert_eq!(client.get_escrow(&escrow_3).status, EscrowStatus::Disbursed);
+    assert_eq!(token_client.balance(&anchor), 9_800 + 4_900);
+    assert_eq!(token_client.balance(&treasury), 200 + 100);
+}

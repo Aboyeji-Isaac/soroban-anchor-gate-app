@@ -13,8 +13,8 @@ use crate::types::{
     VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
-    contract, contractclient, contractimpl, symbol_short, token, Address, Bytes, BytesN, Env,
-    Symbol, Vec,
+    contract, contractclient, contractimpl, symbol_short, token, xdr::ToXdr, Address, Bytes,
+    BytesN, Env, Symbol, Vec,
 };
 
 const BPS_DIVISOR: i128 = 10_000;
@@ -59,6 +59,12 @@ pub const MAX_DISBURSEMENT_COMMITMENTS: u32 = 10;
 /// Hard ceiling on the page size served by `get_escrows_paginated`. Requests
 /// for larger pages are clamped, protecting the read path from gas exhaustion.
 pub const MAX_PAGE_SIZE: u32 = 50;
+
+/// Upper bound on Merkle proof depth accepted by `verify_merkle_proof`.
+/// A depth-32 binary Merkle tree accommodates up to 2^32 whitelisted
+/// beneficiaries while keeping SHA-256 verification bounded within Soroban
+/// CPU resource budgets.
+pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
 
 #[contractclient(name = "RateOracleClient")]
 pub trait RateOracle {
@@ -129,54 +135,61 @@ impl EscrowGate {
             .ok_or(EscrowError::ArithmeticOverflow)?;
         Ok(deviation <= allowed)
     }
-}
 
-#[contractimpl]
-impl EscrowGate {
-    pub fn init(
-        env: Env,
-        admin: Address,
-        treasury: Address,
-        fee_bps: u32,
+    /// Commutatively hashes two 32-byte Merkle nodes using SHA-256 by ordering
+    /// the pair lexicographically (`min(left, right) || max(left, right)`).
+    fn hash_merkle_pair(env: &Env, left: &BytesN<32>, right: &BytesN<32>) -> BytesN<32> {
+        let left_arr = left.to_array();
+        let right_arr = right.to_array();
+        let mut combined = [0u8; 64];
+        if left_arr <= right_arr {
+            combined[..32].copy_from_slice(&left_arr);
+            combined[32..].copy_from_slice(&right_arr);
+        } else {
+            combined[..32].copy_from_slice(&right_arr);
+            combined[32..].copy_from_slice(&left_arr);
+        }
+        env.crypto()
+            .sha256(&Bytes::from_array(env, &combined))
+            .into()
+    }
+
+    /// Resolves the active beneficiary whitelist Merkle root for `token`.
+    /// A corridor-specific root (`CorridorMerkleRoot(token)`) takes precedence
+    /// over the contract-wide default (`BeneficiaryMerkleRoot`).
+    fn get_active_merkle_root(env: &Env, token: &Address) -> Option<BytesN<32>> {
+        if let Some(corridor_root) = env
+            .storage()
+            .instance()
+            .get::<DataKey, BytesN<32>>(&DataKey::CorridorMerkleRoot(token.clone()))
+        {
+            return Some(corridor_root);
+        }
+        env.storage()
+            .instance()
+            .get::<DataKey, BytesN<32>>(&DataKey::BeneficiaryMerkleRoot)
+    }
+
+    /// Enforces Merkle-proof beneficiary membership whenever the target corridor
+    /// has an active Merkle root configured.
+    fn validate_corridor_beneficiary(
+        env: &Env,
+        token: &Address,
+        beneficiary: &Address,
+        merkle_proof: Option<&Vec<BytesN<32>>>,
     ) -> Result<(), EscrowError> {
-        if env.storage().instance().has(&DataKey::Admin) {
-            return Err(EscrowError::AlreadyInitialized);
+        if let Some(root) = Self::get_active_merkle_root(env, token) {
+            let proof = merkle_proof.ok_or(EscrowError::Unauthorized)?;
+            let leaf = Self::compute_beneficiary_leaf(env.clone(), beneficiary.clone());
+            if !Self::verify_merkle_proof(env.clone(), leaf, proof.clone(), root) {
+                return Err(EscrowError::Unauthorized);
+            }
         }
-        if fee_bps > 1000 {
-            return Err(EscrowError::InvalidBps);
-        }
-
-        admin.require_auth();
-
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&DataKey::AdminRegistry(admin.clone()), &true);
-        env.storage().instance().set(&DataKey::AdminCount, &1u32);
-        env.storage().instance().set(&DataKey::Treasury, &treasury);
-        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
-        env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
-        env.storage().instance().set(&DataKey::StreamCounter, &0u64);
-        env.storage()
-            .instance()
-            .set(&DataKey::ContractVersion, &1u32);
-        env.storage()
-            .instance()
-            .set(&DataKey::AllowClawbackTokens, &true);
-        env.storage()
-            .instance()
-            .set(&DataKey::KeeperBountyBps, &0u32);
-        env.storage()
-            .instance()
-            .set(&DataKey::ProposalCounter, &0u64);
-        env.storage()
-            .instance()
-            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
-
         Ok(())
     }
 
-    pub fn create_escrow(
+    #[allow(clippy::too_many_arguments)]
+    fn create_escrow_internal(
         env: Env,
         payer: Address,
         beneficiary: Address,
@@ -184,6 +197,7 @@ impl EscrowGate {
         amount: i128,
         profile_hash: BytesN<32>,
         lock_duration: u64,
+        merkle_proof: Option<Vec<BytesN<32>>>,
     ) -> Result<u64, EscrowError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         if !env.storage().instance().has(&DataKey::Admin) {
@@ -205,6 +219,9 @@ impl EscrowGate {
         {
             return Err(EscrowError::ClawbackNotAllowed);
         }
+
+        // --- Merkle-Proof Beneficiary Whitelist Check (Issue 54) ---
+        Self::validate_corridor_beneficiary(&env, &token, &beneficiary, merkle_proof.as_ref())?;
 
         // --- Rate-Limiting Volume Governor Check (Issue 57) ---
         let current_time = env.ledger().timestamp();
@@ -306,6 +323,98 @@ impl EscrowGate {
         );
 
         Ok(counter)
+    }
+}
+
+#[contractimpl]
+impl EscrowGate {
+    pub fn init(
+        env: Env,
+        admin: Address,
+        treasury: Address,
+        fee_bps: u32,
+    ) -> Result<(), EscrowError> {
+        if env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::AlreadyInitialized);
+        }
+        if fee_bps > 1000 {
+            return Err(EscrowError::InvalidBps);
+        }
+
+        admin.require_auth();
+
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::AdminRegistry(admin.clone()), &true);
+        env.storage().instance().set(&DataKey::AdminCount, &1u32);
+        env.storage().instance().set(&DataKey::Treasury, &treasury);
+        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
+        env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
+        env.storage().instance().set(&DataKey::StreamCounter, &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::ContractVersion, &1u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::AllowClawbackTokens, &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::KeeperBountyBps, &0u32);
+        env.storage()
+            .instance()
+            .set(&DataKey::ProposalCounter, &0u64);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        Ok(())
+    }
+
+    pub fn create_escrow(
+        env: Env,
+        payer: Address,
+        beneficiary: Address,
+        token: Address,
+        amount: i128,
+        profile_hash: BytesN<32>,
+        lock_duration: u64,
+    ) -> Result<u64, EscrowError> {
+        Self::create_escrow_internal(
+            env,
+            payer,
+            beneficiary,
+            token,
+            amount,
+            profile_hash,
+            lock_duration,
+            None,
+        )
+    }
+
+    /// Creates an escrow while supplying a SHA-256 Merkle inclusion proof for
+    /// `beneficiary` against the corridor's restricted whitelist root.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_escrow_with_proof(
+        env: Env,
+        payer: Address,
+        beneficiary: Address,
+        token: Address,
+        amount: i128,
+        profile_hash: BytesN<32>,
+        lock_duration: u64,
+        merkle_proof: Vec<BytesN<32>>,
+    ) -> Result<u64, EscrowError> {
+        Self::create_escrow_internal(
+            env,
+            payer,
+            beneficiary,
+            token,
+            amount,
+            profile_hash,
+            lock_duration,
+            Some(merkle_proof),
+        )
     }
 
     pub fn configure_rate_oracle(
@@ -2858,5 +2967,200 @@ impl EscrowGate {
             .persistent()
             .get(&DataKey::AnchorStake(anchor))
             .ok_or(EscrowError::NoStakeFound)
+    }
+
+    // ── Issue #54: Merkle-proof membership for restricted beneficiary whitelists ─
+
+    /// Admin sets the global SHA-256 Merkle root restricting eligible beneficiaries
+    /// across all corridors that do not define a corridor-specific override.
+    pub fn set_merkle_root(env: Env, caller: Address, root: BytesN<32>) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::BeneficiaryMerkleRoot, &root);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "merkle_root_set"), caller), root);
+        Ok(())
+    }
+
+    /// Admin clears the global SHA-256 beneficiary Merkle root.
+    pub fn clear_merkle_root(env: Env, caller: Address) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::BeneficiaryMerkleRoot);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "merkle_root_cleared"), caller), true);
+        Ok(())
+    }
+
+    /// Returns the currently configured global SHA-256 beneficiary Merkle root, if any.
+    pub fn get_merkle_root(env: Env) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get(&DataKey::BeneficiaryMerkleRoot)
+    }
+
+    /// Admin sets a SHA-256 Merkle root restricting eligible beneficiaries for a
+    /// specific token settlement corridor.
+    pub fn set_corridor_merkle_root(
+        env: Env,
+        caller: Address,
+        token: Address,
+        root: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::CorridorMerkleRoot(token.clone()), &root);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "corridor_root_set"), token),
+            (caller, root),
+        );
+        Ok(())
+    }
+
+    /// Admin removes the corridor-specific SHA-256 Merkle root for `token`.
+    pub fn clear_corridor_merkle_root(
+        env: Env,
+        caller: Address,
+        token: Address,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        env.storage()
+            .instance()
+            .remove(&DataKey::CorridorMerkleRoot(token.clone()));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events()
+            .publish((Symbol::new(&env, "corridor_root_cleared"), token), caller);
+        Ok(())
+    }
+
+    /// Returns the corridor-specific SHA-256 Merkle root for `token`, if configured.
+    pub fn get_corridor_merkle_root(env: Env, token: Address) -> Option<BytesN<32>> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CorridorMerkleRoot(token))
+    }
+
+    /// Returns `true` when `token` is governed by either a corridor-specific or
+    /// global beneficiary Merkle root.
+    pub fn is_corridor_restricted(env: Env, token: Address) -> bool {
+        Self::get_active_merkle_root(&env, &token).is_some()
+    }
+
+    /// Computes the canonical SHA-256 leaf digest for a beneficiary `Address`
+    /// (`sha256(beneficiary.to_xdr())`). Because an XDR-encoded Soroban `Address`
+    /// is 40 or 44 bytes (never 64 bytes), leaf preimages are length-separated
+    /// from 64-byte internal Merkle pair preimages.
+    pub fn compute_beneficiary_leaf(env: Env, beneficiary: Address) -> BytesN<32> {
+        let encoded = beneficiary.to_xdr(&env);
+        env.crypto().sha256(&encoded).into()
+    }
+
+    /// Verifies a SHA-256 sorted-pair Merkle inclusion proof for `leaf` against `root`.
+    ///
+    /// At each level the current digest and proof sibling are sorted
+    /// lexicographically before hashing (`sha256(min(a, b) || max(a, b))`).
+    /// Proofs deeper than `MAX_MERKLE_PROOF_DEPTH` are rejected.
+    pub fn verify_merkle_proof(
+        env: Env,
+        leaf: BytesN<32>,
+        proof: Vec<BytesN<32>>,
+        root: BytesN<32>,
+    ) -> bool {
+        if proof.len() > MAX_MERKLE_PROOF_DEPTH {
+            return false;
+        }
+        let mut computed_hash = leaf;
+        for sibling in proof.iter() {
+            computed_hash = Self::hash_merkle_pair(&env, &computed_hash, &sibling);
+        }
+        computed_hash == root
+    }
+
+    /// Convenience view checking whether `beneficiary` satisfies the active
+    /// Merkle whitelist for `token` given `proof`. Returns `true` if `token`
+    /// is unrestricted.
+    pub fn verify_beneficiary_membership(
+        env: Env,
+        token: Address,
+        beneficiary: Address,
+        proof: Vec<BytesN<32>>,
+    ) -> bool {
+        Self::validate_corridor_beneficiary(&env, &token, &beneficiary, Some(&proof)).is_ok()
+    }
+
+    /// Releases a funded escrow to an anchor disbursement address after
+    /// re-verifying the escrow beneficiary's Merkle inclusion proof against the
+    /// corridor's current active Merkle root (supporting post-creation root rotation).
+    pub fn release_to_anchor_with_proof(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        anchor_disbursement_address: Address,
+        merkle_proof: Vec<BytesN<32>>,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        Self::validate_corridor_beneficiary(
+            &env,
+            &record.token,
+            &record.beneficiary,
+            Some(&merkle_proof),
+        )?;
+
+        Self::release_to_anchor(env, escrow_id, caller, anchor_disbursement_address)
     }
 }

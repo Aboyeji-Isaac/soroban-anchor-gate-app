@@ -160,6 +160,9 @@ pub enum DataKey {
     // Dynamic anchor collateralisation (Issue 66)
     AnchorStake(Address),
     AnchorStakeTime(Address),
+    // Merkle-proof beneficiary whitelist (Issue 54)
+    BeneficiaryMerkleRoot,
+    CorridorMerkleRoot(Address),
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.
