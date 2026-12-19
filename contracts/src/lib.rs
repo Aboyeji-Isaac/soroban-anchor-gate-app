@@ -54,7 +54,7 @@ pub const ROLLING_WINDOW_SECONDS: u64 = 3600;
 /// Upper bound on the number of legs accepted by `release_split`. Each leg costs
 /// one token transfer plus one event, so the cap keeps the worst-case
 /// invocation far below the per-transaction CPU/memory/event limits.
-pub const MAX_DISBURSEMENT_COMMITMENTS: u32 = 10;
+pub const MAX_DISBURSEMENT_COMMITMENTS: u32 = 20;
 
 /// Hard ceiling on the page size served by `get_escrows_paginated`. Requests
 /// for larger pages are clamped, protecting the read path from gas exhaustion.
@@ -451,6 +451,44 @@ impl EscrowGate {
         }
     }
 
+    /// Computes the protocol fee and referral share for a release amount.
+    ///
+    /// Both divisions truncate toward zero, matching the original inline
+    /// calculations: `fee = amount * fee_bps / 10_000`, and the referrer
+    /// receives 20% of that fee when one is configured. Returns
+    /// `(fee_amount, referral_fee)`.
+    #[inline]
+    fn compute_fee_and_referrer(
+        amount: i128,
+        fee_bps: u32,
+        has_referrer: bool,
+    ) -> Result<(i128, i128), EscrowError> {
+        Self::compute_fee_and_referrer_core(amount, fee_bps, has_referrer)
+    }
+
+    /// Out-of-line body shared by every release entrypoint so the fee math is
+    /// emitted once in the WASM binary instead of duplicated at each call site.
+    #[inline(never)]
+    fn compute_fee_and_referrer_core(
+        amount: i128,
+        fee_bps: u32,
+        has_referrer: bool,
+    ) -> Result<(i128, i128), EscrowError> {
+        let fee_amount = amount
+            .checked_mul(fee_bps as i128)
+            .ok_or(EscrowError::ArithmeticOverflow)?
+            / BPS_DIVISOR;
+        let referral_fee = if has_referrer {
+            fee_amount
+                .checked_mul(20)
+                .ok_or(EscrowError::ArithmeticOverflow)?
+                / 100
+        } else {
+            0
+        };
+        Ok((fee_amount, referral_fee))
+    }
+
     fn batch_release_internal(
         env: Env,
         caller: Address,
@@ -559,24 +597,13 @@ impl EscrowGate {
                 );
             }
 
-            let fee_amount = distributable_amount
-                .checked_mul(fee_bps as i128)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / BPS_DIVISOR;
-
             let terms: Option<EscrowTerms> = env
                 .storage()
                 .persistent()
                 .get(&DataKey::EscrowTerms(escrow_id));
             let referrer = terms.and_then(|t| t.referrer);
-            let referral_fee = if referrer.is_some() {
-                fee_amount
-                    .checked_mul(20)
-                    .ok_or(EscrowError::ArithmeticOverflow)?
-                    / 100
-            } else {
-                0
-            };
+            let (fee_amount, referral_fee) =
+                Self::compute_fee_and_referrer(distributable_amount, fee_bps, referrer.is_some())?;
             let treasury_fee = fee_amount
                 .checked_sub(referral_fee)
                 .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1183,26 +1210,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1308,10 +1325,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_base
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
+        let terms: Option<EscrowTerms> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowTerms(escrow_id));
+        let has_referrer = terms
+            .as_ref()
+            .and_then(|terms| terms.referrer.as_ref())
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_base, fee_bps, has_referrer)?;
         let distributable = distributable_base
             .checked_sub(fee_amount)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1365,22 +1388,6 @@ impl EscrowGate {
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
-        let terms: Option<EscrowTerms> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
-            .as_ref()
-            .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -2539,26 +2546,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -2749,26 +2746,16 @@ impl EscrowGate {
             .get(&DataKey::Treasury)
             .ok_or(EscrowError::NotInitialized)?;
 
-        let fee_amount = distributable_amount
-            .checked_mul(fee_bps as i128)
-            .ok_or(EscrowError::ArithmeticOverflow)?
-            / BPS_DIVISOR;
         let terms: Option<EscrowTerms> = env
             .storage()
             .persistent()
             .get(&DataKey::EscrowTerms(escrow_id));
-        let referral_fee = if terms
+        let has_referrer = terms
             .as_ref()
             .and_then(|terms| terms.referrer.as_ref())
-            .is_some()
-        {
-            fee_amount
-                .checked_mul(20)
-                .ok_or(EscrowError::ArithmeticOverflow)?
-                / 100
-        } else {
-            0
-        };
+            .is_some();
+        let (fee_amount, referral_fee) =
+            Self::compute_fee_and_referrer(distributable_amount, fee_bps, has_referrer)?;
         let treasury_fee = fee_amount
             .checked_sub(referral_fee)
             .ok_or(EscrowError::ArithmeticOverflow)?;
