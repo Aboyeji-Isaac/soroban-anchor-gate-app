@@ -13,7 +13,6 @@ import (
 	"math/big"
 	"net/http"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -156,7 +155,11 @@ func (k *Keeper) Cycle(ctx context.Context) error {
 }
 
 func (k *Keeper) queryExpiredEscrows(ctx context.Context) ([]EscrowState, error) {
-	return k.queryExpiredEscrowsAt(ctx, time.Now().Unix())
+	nowFn := k.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return k.queryExpiredEscrowsAt(ctx, nowFn().Unix())
 }
 
 func (k *Keeper) queryExpiredEscrowsAt(_ context.Context, now int64) ([]EscrowState, error) {
@@ -166,15 +169,10 @@ func (k *Keeper) queryExpiredEscrowsAt(_ context.Context, now int64) ([]EscrowSt
 
 	var expired []EscrowState
 	allEvents := k.eventStore.ListAll()
-	nowFn := k.now
-	if nowFn == nil {
-		nowFn = time.Now
-	}
 	decodeFn := k.decodePayload
 	if decodeFn == nil {
 		decodeFn = decodeEventPayload
 	}
-	now := nowFn().Unix()
 
 	for _, event := range allEvents {
 		if event.State != store.StateObserved {
@@ -188,12 +186,16 @@ func (k *Keeper) queryExpiredEscrowsAt(_ context.Context, now int64) ([]EscrowSt
 			}
 			continue
 		}
-		if now >= payload.UnlockTime {
+		if now > payload.UnlockTime {
+			var payoutCopy *big.Int
+			if payload.PayoutAmount != nil {
+				payoutCopy = new(big.Int).Set(payload.PayoutAmount)
+			}
 			expired = append(expired, EscrowState{
 				EventID:      event.EventID,
 				EscrowID:     payload.EscrowID,
 				ProfileHash:  payload.ProfileHashHex,
-				PayoutAmount: new(big.Int).Set(payload.PayoutAmount),
+				PayoutAmount: payoutCopy,
 				UnlockTime:   payload.UnlockTime,
 				Status:       "FUNDED",
 			})
