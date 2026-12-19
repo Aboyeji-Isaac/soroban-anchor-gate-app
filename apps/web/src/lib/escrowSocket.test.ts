@@ -301,6 +301,72 @@ describe("EscrowSocketClient with fake socket", () => {
     client.stop();
   });
 
+  test("stop() cancels the pending reconnect timer", () => {
+    const cancelled: unknown[] = [];
+    FakeSocket.instances = [];
+    const scheduled: Array<() => void> = [];
+    const client = new EscrowSocketClient({
+      url: "ws://relay.test/ws",
+      escrowId: "42",
+      createSocket: (url) => new FakeSocket(url),
+      backoff: { jitter: 0 },
+      schedule: (fn) => {
+        scheduled.push(fn);
+        return "timer-1";
+      },
+      cancel: (h) => cancelled.push(h),
+      onUpdate: () => undefined,
+    });
+    client.start();
+    FakeSocket.instances[0].serverDrop();
+    assert.strictEqual(scheduled.length, 1);
+    client.stop();
+    assert.deepStrictEqual(cancelled, ["timer-1"]);
+    scheduled[0]();
+    assert.strictEqual(FakeSocket.instances.length, 1, "no socket opened after unmount");
+  });
+
+  test("a stale timer from before stop() cannot open a second socket after restart", () => {
+    const { client, scheduled } = setup();
+    client.start();
+    FakeSocket.instances[0].serverDrop();
+    client.stop();
+    client.start();
+    assert.strictEqual(FakeSocket.instances.length, 2);
+    scheduled[0].fn();
+    assert.strictEqual(FakeSocket.instances.length, 2);
+    client.stop();
+  });
+
+  test("applies random jitter to scheduled reconnect delays", () => {
+    FakeSocket.instances = [];
+    const delays: number[] = [];
+    const client = new EscrowSocketClient({
+      url: "ws://relay.test/ws",
+      escrowId: "42",
+      createSocket: (url) => new FakeSocket(url),
+      backoff: { baseMs: 1000, factor: 2, maxMs: 30000, jitter: 0.2 },
+      random: () => 0,
+      schedule: (_fn, ms) => {
+        delays.push(ms);
+        return delays.length;
+      },
+      cancel: () => undefined,
+      onUpdate: () => undefined,
+    });
+    client.start();
+    FakeSocket.instances[0].serverDrop();
+    assert.strictEqual(delays[0], 800, "lower jitter bound");
+    client.stop();
+  });
+
+  test("jittered delays never exceed maxMs and differ across random draws", () => {
+    const low = computeBackoffDelay(20, { baseMs: 500, maxMs: 5000, factor: 2, jitter: 0.5 }, () => 0);
+    const high = computeBackoffDelay(20, { baseMs: 500, maxMs: 5000, factor: 2, jitter: 0.5 }, () => 0.999);
+    assert.ok(high <= 5000);
+    assert.ok(low < high);
+  });
+
   test("rejects invalid escrow ids at construction", () => {
     assert.throws(
       () => new EscrowSocketClient({ url: "ws://x", escrowId: "bad id", onUpdate: () => undefined }),
