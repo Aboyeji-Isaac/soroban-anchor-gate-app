@@ -6,6 +6,7 @@ import {
   EscrowError,
   computeProfileHash,
   disputeRecordToScVal,
+  escrowInitParamsToScVal,
   escrowToScVal,
   feeConfigToScVal,
   formatTokenAmount,
@@ -1065,6 +1066,156 @@ describe("Soroban struct encoding (Escrow, FeeConfig, DisputeRecord)", () => {
           )
         ),
       /resolution_note could not be decoded as UTF-8 text/
+    );
+  });
+});
+
+describe("createEscrowWithParams & EscrowInitParamsInput", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const token = Keypair.random().publicKey();
+  const referrer = Keypair.random().publicKey();
+  const secondaryBeneficiary = Keypair.random().publicKey();
+  const profileHashHex = "aa".repeat(32);
+  const hashlockHex = "bb".repeat(32);
+
+  function mapEntriesByKey(scVal: xdr.ScVal): Map<string, xdr.ScVal> {
+    assert.strictEqual(scVal.type, "scvMap");
+    const entries = scVal.map ?? [];
+    const result = new Map<string, xdr.ScVal>();
+    for (const entry of entries) {
+      assert.strictEqual(entry.key.type, "scvSymbol");
+      result.set(String(scValToNative(entry.key)), entry.val);
+    }
+    return result;
+  }
+
+  test("encodes required fields with omitted optional fields as scvVoid", () => {
+    const client = new EscrowGateClient(validConfig);
+    const args = client.buildCreateEscrowWithParamsTx({
+      payer,
+      beneficiary,
+      token,
+      amount: 1_000_000n,
+      profileHashHex,
+      lockDuration: 86_400n,
+      cancellationPenaltyBps: 250,
+    });
+
+    assert.strictEqual(args.length, 1);
+    const roundTripped = xdr.ScVal.fromXDR(args[0].toXDR());
+    assert.strictEqual(roundTripped.type, "scvMap");
+    const keys = (roundTripped.map ?? []).map((e) =>
+      String(scValToNative(e.key))
+    );
+    assert.deepStrictEqual(keys, [...keys].sort());
+
+    const fields = mapEntriesByKey(roundTripped);
+    assert.strictEqual(scValToNative(fields.get("payer")!), payer);
+    assert.strictEqual(scValToNative(fields.get("beneficiary")!), beneficiary);
+    assert.strictEqual(scValToNative(fields.get("token")!), token);
+    assert.strictEqual(scValToNative(fields.get("amount")!), 1_000_000n);
+    assert.strictEqual(
+      Buffer.from(scValToNative(fields.get("profile_hash")!) as Uint8Array).toString("hex"),
+      profileHashHex
+    );
+    assert.strictEqual(scValToNative(fields.get("lock_duration")!), 86_400n);
+    assert.strictEqual(scValToNative(fields.get("cancellation_penalty_bps")!), 250);
+    assert.strictEqual(fields.get("referrer")!.type, "scvVoid");
+    assert.strictEqual(fields.get("committed_rate")!.type, "scvVoid");
+    assert.strictEqual(fields.get("hashlock")!.type, "scvVoid");
+    assert.strictEqual(fields.get("secondary_beneficiary")!.type, "scvVoid");
+  });
+
+  test("serializes optional referrer, committed_rate, hashlock, and secondary_beneficiary to XDR", () => {
+    const client = new EscrowGateClient(validConfig);
+    const op = client.createEscrowWithParams({
+      payer,
+      beneficiary,
+      token,
+      amount: 2_500_000n,
+      profileHashHex,
+      lockDuration: 3_600n,
+      cancellationPenaltyBps: 500,
+      referrer,
+      committedRate: 1_050_000n,
+      hashlockHex,
+      secondaryBeneficiary,
+    });
+
+    const roundTrippedOp = xdr.Operation.fromXDR(op.toXDR());
+    assert.strictEqual(roundTrippedOp.body.type, "invokeHostFunction");
+    const hostFn = roundTrippedOp.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(hostFn.type, "hostFunctionTypeInvokeContract");
+    const invokeArgs = hostFn.invokeContract;
+    assert.strictEqual(
+      invokeArgs.functionName.toString(),
+      "create_escrow_with_params"
+    );
+    assert.strictEqual(invokeArgs.args.length, 1);
+
+    const fields = mapEntriesByKey(invokeArgs.args[0]);
+    assert.strictEqual(scValToNative(fields.get("referrer")!), referrer);
+    assert.strictEqual(scValToNative(fields.get("committed_rate")!), 1_050_000n);
+    assert.strictEqual(
+      Buffer.from(scValToNative(fields.get("hashlock")!) as Uint8Array).toString("hex"),
+      hashlockHex
+    );
+    assert.strictEqual(
+      scValToNative(fields.get("secondary_beneficiary")!),
+      secondaryBeneficiary
+    );
+  });
+
+  test("validates amounts, bps, addresses, hashlock, and unknown fields", () => {
+    const base = {
+      payer,
+      beneficiary,
+      token,
+      amount: 100n,
+      profileHashHex,
+      lockDuration: 60n,
+      cancellationPenaltyBps: 0,
+    };
+
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, amount: 0n }),
+      /amount must be greater than zero/
+    );
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, cancellationPenaltyBps: 10_001 }),
+      /cancellationPenaltyBps must be between 0 and 10000/
+    );
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, committedRate: 0n }),
+      /committedRate must be greater than zero/
+    );
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, referrer: "BAD_ADDR" }),
+      /referrer must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, secondaryBeneficiary: "BAD_ADDR" }),
+      /secondaryBeneficiary must be a formatted Stellar address/
+    );
+    assert.throws(
+      () => escrowInitParamsToScVal({ ...base, hashlockHex: "deadbeef" }),
+      /hashlockHex must be exactly 32 bytes/
+    );
+    assert.throws(
+      () =>
+        escrowInitParamsToScVal({
+          ...base,
+          unknownField: 1,
+        } as unknown as Parameters<typeof escrowInitParamsToScVal>[0]),
+      /unsupported field/
     );
   });
 });

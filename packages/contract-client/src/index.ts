@@ -26,6 +26,8 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { escrowInitParamsToScVal } from "./encoding";
+import type { EscrowInitParamsInput } from "./encoding";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -470,6 +472,40 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `create_escrow_with_params` method.
+   *
+   * @param params - Structured escrow initialization parameters including
+   *   optional referral attribution, committed rate, HTLC hashlock, and
+   *   secondary beneficiary.
+   * @returns Single-element ScVal argument array containing the encoded
+   *   `EscrowInitParams` struct.
+   * @throws {Error} If any required or optional parameter fails validation.
+   */
+  public buildCreateEscrowWithParamsTx(
+    params: EscrowInitParamsInput
+  ): xdr.ScVal[] {
+    return [escrowInitParamsToScVal(params)];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `create_escrow_with_params`.
+   *
+   * @param params - Structured escrow initialization parameters including
+   *   optional referral attribution, committed rate, HTLC hashlock, and
+   *   secondary beneficiary.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any required or optional parameter fails validation.
+   */
+  public createEscrowWithParams(
+    params: EscrowInitParamsInput
+  ): xdr.Operation {
+    return this.buildOperation(
+      "create_escrow_with_params",
+      this.buildCreateEscrowWithParamsTx(params)
+    );
+  }
+
+  /**
    * Builds arguments for the contract's `release_to_anchor` method.
    *
    * @param params - Escrow identifier, authorized caller, and anchor
@@ -604,6 +640,7 @@ export class EscrowGateClient {
     method:
       | "init"
       | "create_escrow"
+      | "create_escrow_with_params"
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"
