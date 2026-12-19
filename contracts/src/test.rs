@@ -1751,7 +1751,8 @@ fn test_gas_benchmark_release_split_scaling() {
     let env = Env::default();
     env.mock_all_auths();
     let legs = MAX_DISBURSEMENT_COMMITMENTS;
-    let (client, _, _, _, payer, _, escrow_id) = setup_funded_escrow(&env, 1_000, 100_000);
+    let (client, _, _, _, payer, _, escrow_id) =
+        setup_funded_escrow(&env, 1_000, (legs as i128) * 10_000);
     let mut commitments = Vec::new(&env);
     for i in 0..legs {
         commitments.push_back(commitment(&env, &Address::generate(&env), 9_000, i as u8));
