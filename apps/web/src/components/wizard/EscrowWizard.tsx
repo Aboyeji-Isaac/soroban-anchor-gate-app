@@ -1,13 +1,16 @@
 "use client";
 
-import React, { useEffect, useReducer, useState } from "react";
+import React, { useEffect, useReducer, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   LAST_STEP,
   WIZARD_STEPS,
   WizardState,
+  clearWizardDraft,
   initialWizardState,
+  loadWizardDraft,
+  saveWizardDraft,
   validateStep,
   wizardReducer,
 } from "@/lib/wizard";
@@ -42,6 +45,39 @@ export function EscrowWizard(props: EscrowWizardProps) {
   const [state, dispatch] = useReducer(wizardReducer, tokens[0]?.address ?? "", initialWizardState);
   const [touched, setTouched] = useState(false);
   const [preview, setPreview] = useState<string | null>(null);
+  const hydratedRef = useRef(false);
+  const routingInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Restore safe non-PII draft values from sessionStorage after mount (SSR-safe).
+  useEffect(() => {
+    const draft = loadWizardDraft();
+    if (draft) {
+      dispatch({ type: "restoreDraft", draft });
+    }
+    hydratedRef.current = true;
+  }, []);
+
+  // Persist only non-sensitive draft fields across accidental page refreshes.
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    saveWizardDraft({
+      token: state.token,
+      amount: state.amount,
+      beneficiary: state.beneficiary,
+      lockDurationDays: state.lockDurationDays,
+    });
+  }, [state.token, state.amount, state.beneficiary, state.lockDurationDays]);
+
+  // Explicitly wipe sensitive banking details from DOM/state on unmount.
+  useEffect(() => {
+    const input = routingInputRef;
+    return () => {
+      if (input.current) {
+        input.current.value = "";
+      }
+      dispatch({ type: "clearSensitive" });
+    };
+  }, []);
 
   // Real-time balance check whenever the wallet or token changes.
   useEffect(() => {
@@ -137,7 +173,16 @@ export function EscrowWizard(props: EscrowWizardProps) {
           </div>
           <div className="space-y-2">
             <label className={labelCls} htmlFor="wiz-bank">Recipient bank IBAN / routing details</label>
-            <Input id="wiz-bank" placeholder="IBAN: DE89370400440532013000" value={state.routingInfo} onChange={set("routingInfo")} aria-describedby="wiz-bank-hint" aria-invalid={Boolean(error)} />
+            <Input
+              id="wiz-bank"
+              ref={routingInputRef}
+              autoComplete="off"
+              placeholder="IBAN: DE89370400440532013000"
+              value={state.routingInfo}
+              onChange={set("routingInfo")}
+              aria-describedby="wiz-bank-hint"
+              aria-invalid={Boolean(error)}
+            />
             <p id="wiz-bank-hint" className="text-xs text-muted-foreground">
               Only a SHA-256 <code className="font-mono">profile_hash</code> is stored onchain; raw details never leave your browser.
             </p>
@@ -194,7 +239,10 @@ export function EscrowWizard(props: EscrowWizardProps) {
         ) : (
           <Button
             type="button"
-            onClick={() => onSubmit(state)}
+            onClick={async () => {
+              await onSubmit(state);
+              clearWizardDraft();
+            }}
             disabled={busy || !walletAddress || !balanceOk}
           >
             {walletAddress ? "Sign with Freighter" : "Connect wallet to sign"}
