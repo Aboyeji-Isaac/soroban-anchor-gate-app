@@ -1,17 +1,56 @@
 package api
 
 import (
+	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	_ "embed"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
 )
+
+// RequestIDHeader is the HTTP header name used to carry request correlation IDs.
+const RequestIDHeader = "X-Request-ID"
+
+// Standardized machine-readable error codes returned in ErrorResponse payloads.
+const (
+	ErrCodeBadRequest       = "BAD_REQUEST"
+	ErrCodeUnauthorized     = "UNAUTHORIZED"
+	ErrCodeNotFound         = "NOT_FOUND"
+	ErrCodeMethodNotAllowed = "METHOD_NOT_ALLOWED"
+	ErrCodeInternalError    = "INTERNAL_ERROR"
+)
+
+type requestIDContextKey struct{}
+
+var requestIDFallbackCounter atomic.Uint64
+
+// RequestIDFromContext returns the request ID stored in ctx, or an empty string if unset.
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if id, ok := ctx.Value(requestIDContextKey{}).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// WithRequestID returns a copy of ctx carrying requestID.
+func WithRequestID(ctx context.Context, requestID string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, requestID)
+}
 
 //go:embed openapi.json
 var openAPISpec []byte
@@ -26,6 +65,7 @@ type Server struct {
 	adminKey   string
 	paused     bool
 	escrows    map[string]EscrowResponse
+	logger     *slog.Logger
 }
 
 // HealthResponse represents the health status of the relay daemon.
@@ -74,8 +114,10 @@ type EscrowResponse struct {
 
 // ErrorResponse represents standard error JSON.
 type ErrorResponse struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
+	Code      string `json:"code"`
+	Error     string `json:"error"`
+	Message   string `json:"message"`
+	RequestID string `json:"request_id,omitempty"`
 }
 
 // NewServer creates a new HTTP API server instance.
@@ -115,6 +157,23 @@ func (s *Server) SetAdminKey(key string) {
 	s.adminKey = key
 }
 
+// SetLogger configures the structured logger used for request and error logs.
+func (s *Server) SetLogger(logger *slog.Logger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.logger = logger
+}
+
+func (s *Server) getLogger() *slog.Logger {
+	s.mu.RLock()
+	l := s.logger
+	s.mu.RUnlock()
+	if l != nil {
+		return l
+	}
+	return slog.Default()
+}
+
 // SetPaused updates the processing pause state.
 func (s *Server) SetPaused(paused bool) {
 	s.mu.Lock()
@@ -136,7 +195,7 @@ func (s *Server) RegisterEscrow(escrow EscrowResponse) {
 	s.escrows[escrow.EscrowID] = escrow
 }
 
-// Handler returns the HTTP handler with all registered routes.
+// Handler returns the HTTP handler with all registered routes wrapped in request ID middleware.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
@@ -147,7 +206,114 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/escrows/", s.handleEscrowByID)
 	mux.HandleFunc("/openapi.json", s.handleOpenAPISpec)
 	mux.HandleFunc("/swagger.json", s.handleOpenAPISpec)
-	return mux
+	mux.HandleFunc("/", s.handleNotFound)
+	return s.requestIDMiddleware(mux)
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(statusCode int) {
+	if !r.wroteHeader {
+		r.status = statusCode
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := sanitizeRequestID(r.Header.Get(RequestIDHeader))
+		if reqID == "" {
+			reqID = generateRequestID()
+		}
+
+		w.Header().Set(RequestIDHeader, reqID)
+		ctx := WithRequestID(r.Context(), reqID)
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		started := time.Now()
+
+		next.ServeHTTP(rec, r.WithContext(ctx))
+
+		s.getLogger().InfoContext(ctx, "HTTP request processed",
+			"request_id", reqID,
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"duration_ms", time.Since(started).Milliseconds(),
+		)
+	})
+}
+
+func sanitizeRequestID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 128 {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b < 0x21 || b > 0x7e {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func generateRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		seq := requestIDFallbackCounter.Add(1)
+		return fmt.Sprintf("req-%d-%d", time.Now().UnixNano(), seq)
+	}
+	// Format as UUID v4.
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (s *Server) writeJSONError(w http.ResponseWriter, r *http.Request, status int, code, errKey, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	reqID := RequestIDFromContext(r.Context())
+	if reqID == "" {
+		reqID = w.Header().Get(RequestIDHeader)
+	}
+
+	s.getLogger().WarnContext(r.Context(), "HTTP API error response",
+		"request_id", reqID,
+		"error_code", code,
+		"error", errKey,
+		"message", message,
+		"status", status,
+		"method", r.Method,
+		"path", r.URL.Path,
+	)
+
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(ErrorResponse{
+		Code:      code,
+		Error:     errKey,
+		Message:   message,
+		RequestID: reqID,
+	})
+}
+
+func (s *Server) handleNotFound(w http.ResponseWriter, r *http.Request) {
+	s.writeJSONError(w, r, http.StatusNotFound, ErrCodeNotFound, "not_found", "endpoint not found")
 }
 
 func (s *Server) checkAdminAuth(r *http.Request) bool {
@@ -184,7 +350,7 @@ func (s *Server) checkAdminAuth(r *http.Request) bool {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
@@ -207,7 +373,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
@@ -240,25 +406,26 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminPause(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 
 	if !s.checkAdminAuth(r) {
-		w.WriteHeader(http.StatusUnauthorized)
-		_ = json.NewEncoder(w).Encode(ErrorResponse{
-			Error:   "unauthorized",
-			Message: "missing or invalid admin API key",
-		})
+		s.writeJSONError(w, r, http.StatusUnauthorized, ErrCodeUnauthorized, "unauthorized", "missing or invalid admin API key")
 		return
 	}
 
 	shouldPause := true
-	if r.Body != nil && r.ContentLength > 0 {
+	if r.Body != nil && r.ContentLength != 0 {
 		var req PauseRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Paused != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			if !errors.Is(err, io.EOF) {
+				s.writeJSONError(w, r, http.StatusBadRequest, ErrCodeBadRequest, "bad_request", "invalid JSON request body")
+				return
+			}
+		} else if req.Paused != nil {
 			shouldPause = *req.Paused
 		}
 	}
@@ -280,7 +447,7 @@ func (s *Server) handleAdminPause(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEscrowByID(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
@@ -290,11 +457,7 @@ func (s *Server) handleEscrowByID(w http.ResponseWriter, r *http.Request) {
 	id = strings.TrimSpace(id)
 
 	if id == "" || strings.Contains(id, "/") {
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(ErrorResponse{
-			Error:   "bad_request",
-			Message: "invalid escrow ID format",
-		})
+		s.writeJSONError(w, r, http.StatusBadRequest, ErrCodeBadRequest, "bad_request", "invalid escrow ID format")
 		return
 	}
 
@@ -303,11 +466,7 @@ func (s *Server) handleEscrowByID(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 
 	if !exists {
-		w.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(w).Encode(ErrorResponse{
-			Error:   "not_found",
-			Message: "escrow not found",
-		})
+		s.writeJSONError(w, r, http.StatusNotFound, ErrCodeNotFound, "not_found", "escrow not found")
 		return
 	}
 
@@ -317,7 +476,7 @@ func (s *Server) handleEscrowByID(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
@@ -335,7 +494,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleOpenAPISpec(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		s.writeJSONError(w, r, http.StatusMethodNotAllowed, ErrCodeMethodNotAllowed, "method_not_allowed", "method not allowed")
 		return
 	}
 
