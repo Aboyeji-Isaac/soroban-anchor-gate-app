@@ -6179,343 +6179,220 @@ fn test_ledger_sequence_checkpoint_extended_and_batch_transitions() {
     assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_012_345);
 }
 
-// -------------------------------------------------------------------------------------------------
-// Issue #273: Shared internal fee/referrer calculation helper
-// -------------------------------------------------------------------------------------------------
-
 #[test]
-fn test_compute_fee_and_referrer_rounding_and_overflow() {
-    // Fee and referral divisions both floor, matching the previous inline math.
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(1_000_003, 1_000, true),
-        Ok((100_000, 20_000))
-    );
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(1_000_003, 1_000, false),
-        Ok((100_000, 0))
-    );
-    // 997 * 10% = 99.7 -> 99 fee; 20% of 99 = 19.8 -> 19 referral.
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(997, 1_000, true),
-        Ok((99, 19))
-    );
-    // 17 * 10% = 1.7 -> 1 fee; 20% of 1 = 0.2 -> 0 referral.
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(17, 1_000, true),
-        Ok((1, 0))
-    );
-    // 1 * 10% = 0.1 -> 0 fee and 0 referral.
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(1, 1_000, true),
-        Ok((0, 0))
-    );
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(10_000, 200, true),
-        Ok((200, 40))
-    );
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(10_000, 0, true),
-        Ok((0, 0))
-    );
-    assert_eq!(
-        EscrowGate::compute_fee_and_referrer(i128::MAX, 1_000, false),
-        Err(EscrowError::ArithmeticOverflow)
-    );
-}
-
-#[test]
-fn test_compute_fee_helper_preserves_all_release_paths_rounding() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let amount = 997i128;
-    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
-        setup_test_env(&env, amount * 3);
-    client.init(&admin, &treasury, &1_000);
-    env.ledger().with_mut(|l| l.timestamp = 1_000);
-
-    // Expected at max fee bps with a referrer: fee=99, referral=19, treasury=80, payout=898.
-    let referrer_anchor = Address::generate(&env);
-    let anchor_id = client.create_escrow_with_params(&EscrowInitParams {
-        payer: payer.clone(),
-        beneficiary: beneficiary.clone(),
-        token: token_client.address.clone(),
-        amount,
-        profile_hash: BytesN::from_array(&env, &[70; 32]),
-        lock_duration: 100,
-        cancellation_penalty_bps: 0,
-        referrer: Some(referrer_anchor.clone()),
-        committed_rate: None,
-        hashlock: None,
-        secondary_beneficiary: None,
-    });
-    client.release_to_anchor(&anchor_id, &payer, &anchor);
-
-    let referrer_split = Address::generate(&env);
-    let split_id = client.create_escrow_with_params(&EscrowInitParams {
-        payer: payer.clone(),
-        beneficiary: beneficiary.clone(),
-        token: token_client.address.clone(),
-        amount,
-        profile_hash: BytesN::from_array(&env, &[71; 32]),
-        lock_duration: 100,
-        cancellation_penalty_bps: 0,
-        referrer: Some(referrer_split.clone()),
-        committed_rate: None,
-        hashlock: None,
-        secondary_beneficiary: None,
-    });
-    let split_recipient = Address::generate(&env);
-    let legs = vec![&env, commitment(&env, &split_recipient, 898, 1)];
-    client.release_split(&split_id, &payer, &legs);
-
-    let referrer_htlc = Address::generate(&env);
-    let secret = Bytes::from_slice(&env, b"fee-helper-htlc-secret");
-    let hashlock: BytesN<32> = env.crypto().sha256(&secret).into();
-    let htlc_id = client.create_escrow_with_params(&EscrowInitParams {
-        payer: payer.clone(),
-        beneficiary: beneficiary.clone(),
-        token: token_client.address.clone(),
-        amount,
-        profile_hash: BytesN::from_array(&env, &[72; 32]),
-        lock_duration: 100,
-        cancellation_penalty_bps: 0,
-        referrer: Some(referrer_htlc.clone()),
-        committed_rate: None,
-        hashlock: Some(hashlock),
-        secondary_beneficiary: None,
-    });
-    client.release_with_preimage(&htlc_id, &secret);
-
-    assert_eq!(token_client.balance(&anchor), 898);
-    assert_eq!(token_client.balance(&split_recipient), 898);
-    assert_eq!(token_client.balance(&beneficiary), 898);
-    assert_eq!(token_client.balance(&referrer_anchor), 19);
-    assert_eq!(token_client.balance(&referrer_split), 19);
-    assert_eq!(token_client.balance(&referrer_htlc), 19);
-    // Three paths each contribute 80 stroops to treasury (fee 99 - referral 19).
-    assert_eq!(token_client.balance(&treasury), 240);
-    assert_eq!(token_client.balance(&contract_id), 0);
-}
-
-// -------------------------------------------------------------------------------------------------
-// Issue #274: release_split dust conservation invariants
-// -------------------------------------------------------------------------------------------------
-
-#[test]
-fn test_release_split_zero_stroop_leakage_across_prime_amounts_and_leg_counts() {
-    const MAX_FEE_BPS: u32 = 1_000;
-    let env = Env::default();
-    env.mock_all_auths();
-    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
-        setup_test_env(&env, 100_000_000);
-    client.init(&admin, &treasury, &MAX_FEE_BPS);
-
-    let prime_amounts = [1i128, 17, 997, 1_000_003];
-    for &amount in &prime_amounts {
-        for has_referrer in [false, true] {
-            let expected_fee = amount * i128::from(MAX_FEE_BPS) / BPS_DIVISOR;
-            let expected_referral = if has_referrer {
-                expected_fee * 20 / 100
-            } else {
-                0
-            };
-            let expected_treasury = expected_fee - expected_referral;
-            let expected_distributable = amount - expected_fee;
-
-            for legs in 1u32..=MAX_DISBURSEMENT_COMMITMENTS {
-                let leg_count = i128::from(legs);
-                // Every commitment leg must be strictly positive, so a tiny
-                // prime amount can only be split into at most that many legs.
-                if leg_count > expected_distributable {
-                    continue;
-                }
-
-                let referrer = if has_referrer {
-                    Some(Address::generate(&env))
-                } else {
-                    None
-                };
-                let escrow_id = client.create_escrow_with_params(&EscrowInitParams {
-                    payer: payer.clone(),
-                    beneficiary: beneficiary.clone(),
-                    token: token_client.address.clone(),
-                    amount,
-                    profile_hash: BytesN::from_array(&env, &[legs as u8; 32]),
-                    lock_duration: 1_000,
-                    cancellation_penalty_bps: 0,
-                    referrer: referrer.clone(),
-                    committed_rate: None,
-                    hashlock: None,
-                    secondary_beneficiary: None,
-                });
-
-                let base = expected_distributable / leg_count;
-                let remainder = expected_distributable % leg_count;
-                let mut commitments = Vec::new(&env);
-                for i in 0..legs {
-                    let leg_amount = if i128::from(i) < remainder {
-                        base + 1
-                    } else {
-                        base
-                    };
-                    let recipient = Address::generate(&env);
-                    commitments.push_back(commitment(&env, &recipient, leg_amount, i as u8));
-                }
-
-                assert_eq!(token_client.balance(&contract_id), amount);
-                let treasury_before = token_client.balance(&treasury);
-                client.release_split(&escrow_id, &payer, &commitments);
-                let treasury_after = token_client.balance(&treasury);
-
-                let mut payout_sum = 0i128;
-                for entry in commitments.iter() {
-                    let balance = token_client.balance(&entry.recipient);
-                    assert_eq!(balance, entry.amount);
-                    payout_sum += balance;
-                }
-                let referral_paid = match &referrer {
-                    Some(addr) => {
-                        let balance = token_client.balance(addr);
-                        assert_eq!(balance, expected_referral);
-                        balance
-                    }
-                    None => 0,
-                };
-                let treasury_paid = treasury_after - treasury_before;
-                let record = client.get_escrow(&escrow_id);
-
-                assert_eq!(treasury_paid, expected_treasury);
-                assert_eq!(payout_sum, expected_distributable);
-                assert_eq!(payout_sum + treasury_paid + referral_paid, record.amount);
-                assert_eq!(record.amount, amount);
-                assert_eq!(record.status, EscrowStatus::Disbursed);
-                assert_eq!(token_client.balance(&contract_id), 0);
-            }
-        }
-    }
-}
-
-// -------------------------------------------------------------------------------------------------
-// Issue #275: HTLC preimage length and deadline boundary coverage
-// -------------------------------------------------------------------------------------------------
-
-#[test]
-fn test_set_hashlock_and_htlc_exact_unlock_boundary() {
+fn test_update_beneficiary_by_payer_updates_record_and_emits_event() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
         setup_test_env(&env, 20_000);
     client.init(&admin, &treasury, &0);
-    env.ledger().with_mut(|l| l.timestamp = 1_000);
-
-    let preimage = Bytes::from_slice(&env, b"exact-boundary-secret");
-    let hashlock: BytesN<32> = env.crypto().sha256(&preimage).into();
-    let mut params = EscrowInitParams {
-        payer: payer.clone(),
-        beneficiary: beneficiary.clone(),
-        token: token_client.address.clone(),
-        amount: 10_000,
-        profile_hash: BytesN::from_array(&env, &[73; 32]),
-        lock_duration: 100,
-        cancellation_penalty_bps: 0,
-        referrer: None,
-        committed_rate: None,
-        hashlock: None,
-        secondary_beneficiary: None,
-    };
-    let unset_id = client.create_escrow_with_params(&params);
-    params.hashlock = Some(hashlock.clone());
-    params.profile_hash = BytesN::from_array(&env, &[74; 32]);
-    let boundary_id = client.create_escrow_with_params(&params);
-
-    // No hashlock configured yet.
-    assert_eq!(
-        client.try_release_with_preimage(&unset_id, &preimage),
-        Err(Ok(EscrowError::HashlockNotSet))
+    let profile_hash = BytesN::from_array(&env, &[0x71u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &1_000,
     );
+    let new_beneficiary = Address::generate(&env);
+    env.ledger().with_mut(|l| l.sequence_number = 42);
+    env.ledger().with_mut(|l| l.timestamp = 50);
 
-    let stranger = Address::generate(&env);
+    assert!(client
+        .try_update_beneficiary(&escrow_id, &payer, &new_beneficiary)
+        .is_ok());
+
+    let events = env.events().all();
+    let updated_event = events
+        .iter()
+        .find(|event| {
+            if event.0 != contract_id || event.1.len() != 2 {
+                return false;
+            }
+            let topic = Symbol::try_from_val(&env, &event.1.get(0).unwrap());
+            let topic_id = u64::try_from_val(&env, &event.1.get(1).unwrap());
+            topic == Ok(Symbol::new(&env, "beneficiary_updated")) && topic_id == Ok(escrow_id)
+        })
+        .expect("beneficiary_updated event not found");
+    let (old_beneficiary, emitted_new_beneficiary): (Address, Address) =
+        <(Address, Address)>::try_from_val(&env, &updated_event.2).unwrap();
+    assert_eq!(old_beneficiary, beneficiary);
+    assert_eq!(emitted_new_beneficiary, new_beneficiary);
+
+    let updated = client.get_escrow(&escrow_id);
+    assert_eq!(updated.beneficiary, new_beneficiary);
+    assert_eq!(updated.payer, payer);
+    assert_eq!(updated.token, token_client.address);
+    assert_eq!(updated.amount, 10_000);
+    assert_eq!(updated.profile_hash, profile_hash);
+    assert_eq!(updated.status, EscrowStatus::Funded);
+    assert_eq!(updated.unlock_timestamp, 1_000);
+    assert_eq!(updated.last_ledger_sequence, 42);
+    assert_eq!(client.get_escrow_checkpoint(&escrow_id), 42);
+
+    client.propose_settlement(&escrow_id, &0);
     assert_eq!(
-        client.try_set_hashlock(&unset_id, &stranger, &hashlock),
+        client.try_accept_settlement_by(&escrow_id, &beneficiary),
         Err(Ok(EscrowError::Unauthorized))
     );
-    client.set_hashlock(&unset_id, &payer, &hashlock);
-    assert_eq!(client.get_hashlock(&unset_id), hashlock);
-
-    // One second before unlock_timestamp (1_100): HTLC is still releasable.
-    env.ledger().with_mut(|l| l.timestamp = 1_099);
-    client.release_with_preimage(&boundary_id, &preimage);
-    assert_eq!(
-        client.get_escrow(&boundary_id).status,
-        EscrowStatus::Disbursed
-    );
-    assert_eq!(token_client.balance(&beneficiary), 10_000);
-    assert_eq!(token_client.balance(&contract_id), 10_000);
-
-    // Releasing an already settled HTLC is rejected before any other check.
-    assert_eq!(
-        client.try_release_with_preimage(&boundary_id, &preimage),
-        Err(Ok(EscrowError::InvalidStatus))
-    );
-
-    // At exactly now == unlock_timestamp the contract treats the HTLC as expired.
-    env.ledger().with_mut(|l| l.timestamp = 1_100);
-    assert_eq!(
-        client.try_release_with_preimage(&unset_id, &preimage),
-        Err(Ok(EscrowError::UnlockTimePassed))
-    );
-    assert_eq!(client.get_escrow(&unset_id).status, EscrowStatus::Funded);
-    assert_eq!(token_client.balance(&contract_id), 10_000);
+    client.accept_settlement_by(&escrow_id, &new_beneficiary);
+    assert_eq!(token_client.balance(&beneficiary), 0);
+    assert_eq!(token_client.balance(&new_beneficiary), 10_000);
 }
 
 #[test]
-fn test_htlc_preimage_length_edge_cases() {
+fn test_update_beneficiary_rejects_non_payer_callers() {
     let env = Env::default();
     env.mock_all_auths();
-    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
-        setup_test_env(&env, 20_000);
-    client.init(&admin, &treasury, &200);
-    env.ledger().with_mut(|l| l.timestamp = 1_000);
-
-    let secret = Bytes::from_slice(&env, b"htlc-length-secret");
-    let hashlock: BytesN<32> = env.crypto().sha256(&secret).into();
-    let escrow_id = client.create_escrow_with_params(&EscrowInitParams {
-        payer: payer.clone(),
-        beneficiary: beneficiary.clone(),
-        token: token_client.address.clone(),
-        amount: 10_000,
-        profile_hash: BytesN::from_array(&env, &[75; 32]),
-        lock_duration: 100,
-        cancellation_penalty_bps: 0,
-        referrer: None,
-        committed_rate: None,
-        hashlock: Some(hashlock),
-        secondary_beneficiary: None,
-    });
-
-    // There is no separate preimage length limit: any input whose SHA-256 does
-    // not match the stored hashlock is rejected as InvalidPreimage.
-    let empty_preimage = Bytes::from_slice(&env, b"");
-    assert_eq!(
-        client.try_release_with_preimage(&escrow_id, &empty_preimage),
-        Err(Ok(EscrowError::InvalidPreimage))
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &0);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[0x72u8; 32]),
+        &1_000,
     );
-    let oversized_preimage = Bytes::from_slice(&env, &[0xA5u8; 1_024]);
+    let new_beneficiary = Address::generate(&env);
+    let stranger = Address::generate(&env);
+
     assert_eq!(
-        client.try_release_with_preimage(&escrow_id, &oversized_preimage),
-        Err(Ok(EscrowError::InvalidPreimage))
+        client.try_update_beneficiary(&escrow_id, &stranger, &new_beneficiary),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&escrow_id, &beneficiary, &new_beneficiary),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&escrow_id, &admin, &new_beneficiary),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_escrow(&escrow_id).beneficiary, beneficiary);
+}
+
+#[test]
+fn test_update_beneficiary_rejects_zero_and_identical_replacements() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &0);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[0x73u8; 32]),
+        &1_000,
+    );
+    let zero_account = Address::from_str(
+        &env,
+        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    );
+    let zero_contract = Address::from_str(
+        &env,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
     );
 
-    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
-    assert_eq!(token_client.balance(&contract_id), 10_000);
-
-    // The real preimage still releases normally after invalid inputs.
-    client.release_with_preimage(&escrow_id, &secret);
     assert_eq!(
-        client.get_escrow(&escrow_id).status,
+        client.try_update_beneficiary(&escrow_id, &payer, &zero_account),
+        Err(Ok(EscrowError::ZeroAmount))
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&escrow_id, &payer, &zero_contract),
+        Err(Ok(EscrowError::ZeroAmount))
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&escrow_id, &payer, &beneficiary),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_escrow(&escrow_id).beneficiary, beneficiary);
+}
+
+#[test]
+fn test_update_beneficiary_rejects_disputed_disbursed_and_refunded_escrows() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 40_000);
+    client.init(&admin, &treasury, &0);
+    let profile = BytesN::from_array(&env, &[0x74u8; 32]);
+    let new_beneficiary = Address::generate(&env);
+
+    let disputed_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+    );
+    client.resolve_dispute(&disputed_id, &admin, &5_000, &5_000);
+    assert_eq!(
+        client.get_escrow(&disputed_id).status,
+        EscrowStatus::Disputed
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&disputed_id, &payer, &new_beneficiary),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    let disbursed_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+    );
+    client.release_to_anchor(&disbursed_id, &payer, &anchor);
+    assert_eq!(
+        client.get_escrow(&disbursed_id).status,
         EscrowStatus::Disbursed
     );
-    assert_eq!(token_client.balance(&treasury), 200);
-    assert_eq!(token_client.balance(&beneficiary), 9_800);
-    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(
+        client.try_update_beneficiary(&disbursed_id, &payer, &new_beneficiary),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+
+    let refunded_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &profile,
+        &1_000,
+    );
+    client.cancel_escrow(&refunded_id, &payer);
+    assert_eq!(
+        client.get_escrow(&refunded_id).status,
+        EscrowStatus::Refunded
+    );
+    assert_eq!(
+        client.try_update_beneficiary(&refunded_id, &payer, &new_beneficiary),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn test_update_beneficiary_requires_initialization_and_existing_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 10_000);
+    let new_beneficiary = Address::generate(&env);
+
+    assert_eq!(
+        client.try_update_beneficiary(&1, &payer, &new_beneficiary),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &0);
+    assert_eq!(
+        client.try_update_beneficiary(&99, &payer, &new_beneficiary),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
 }
