@@ -223,3 +223,16 @@ describe("ReceiptPDF overflow and A4 print layout", () => {
     assert.ok(css.includes("[data-stellar-address]"), "styles Stellar addresses explicitly for print");
   });
 });
+
+test("live state exports without claiming settlement or inventing transaction fields", () => {
+  const state: ReceiptTransaction = { ...MOCK, transactionHash: "", timestamp: "", anchorId: "",
+    escrowId: "42", network: "Testnet", token: "XLM", snapshot: { status: "Funded", contractId: "C123" } };
+  const text = new TextDecoder().decode(buildReceiptPdf(state));
+  assert.match(text, /Escrow state snapshot/);
+  assert.match(text, /Funded/);
+  assert.match(text, /C123/);
+  assert.doesNotMatch(text, /Escrow Settlement Receipt|SETTLED AT|TRANSACTION HASH/);
+  assert.strictEqual(receiptFileName(state), "soroban-anchor-state-42.pdf");
+  assert.throws(() => buildReceiptPdf({ ...state, escrowId: "" }));
+  assert.throws(() => buildReceiptPdf({ ...state, snapshot: undefined }));
+});
