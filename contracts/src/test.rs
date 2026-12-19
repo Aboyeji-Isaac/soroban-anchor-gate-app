@@ -6102,3 +6102,232 @@ fn test_ledger_sequence_checkpoint_extended_and_batch_transitions() {
     h_client.release_to_anchor(&high_id, &h_payer, &h_anchor);
     assert_eq!(h_client.get_escrow_checkpoint(&high_id), 50_012_345);
 }
+
+fn create_disputed_escrow_for_evidence<'a>(
+    env: &'a Env,
+    client: &EscrowGateClient<'a>,
+    admin: &Address,
+    payer: &Address,
+    beneficiary: &Address,
+    token: &Address,
+) -> u64 {
+    let oracle_id = env.register(MockRateOracle, ());
+    set_mock_rate(env, &oracle_id, 2_000);
+    client.configure_rate_oracle(admin, &oracle_id, &100);
+    let anchor = Address::generate(env);
+    let escrow_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token.clone(),
+        amount: 5_000,
+        profile_hash: BytesN::from_array(env, &[0x80u8; 32]),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: Some(1_000),
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    client.release_to_anchor(&escrow_id, payer, &anchor);
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Disputed);
+    escrow_id
+}
+
+#[test]
+fn test_attach_and_get_dispute_evidence_by_authorized_parties() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+    let escrow_id = create_disputed_escrow_for_evidence(
+        &env,
+        &client,
+        &admin,
+        &payer,
+        &beneficiary,
+        &token_client.address,
+    );
+
+    assert_eq!(client.get_dispute_evidence(&escrow_id).len(), 0);
+
+    let hash_one = BytesN::from_array(&env, &[0x11u8; 32]);
+    let hash_two = BytesN::from_array(&env, &[0x22u8; 32]);
+    let hash_three = BytesN::from_array(&env, &[0x33u8; 32]);
+
+    client.attach_dispute_evidence(&escrow_id, &payer, &hash_one);
+    client.attach_dispute_evidence(&escrow_id, &beneficiary, &hash_two);
+    client.attach_dispute_evidence(&escrow_id, &admin, &hash_three);
+
+    let events = env.events().all();
+    let evidence_event = events
+        .iter()
+        .find(|event| {
+            if event.0 != contract_id || event.1.len() != 2 {
+                return false;
+            }
+            let topic = Symbol::try_from_val(&env, &event.1.get(0).unwrap());
+            let topic_id = u64::try_from_val(&env, &event.1.get(1).unwrap());
+            topic == Ok(Symbol::new(&env, "dispute_evidence_attached")) && topic_id == Ok(escrow_id)
+        })
+        .expect("dispute evidence event not found");
+    let (emitted_caller, emitted_hash): (Address, BytesN<32>) =
+        <(Address, BytesN<32>)>::try_from_val(&env, &evidence_event.2).unwrap();
+    assert_eq!(emitted_caller, admin);
+    assert_eq!(emitted_hash, hash_three);
+
+    let stored = client.get_dispute_evidence(&escrow_id);
+    assert_eq!(stored.len(), 3);
+    assert_eq!(stored.get(0).unwrap(), hash_one);
+    assert_eq!(stored.get(1).unwrap(), hash_two);
+    assert_eq!(stored.get(2).unwrap(), hash_three);
+}
+
+#[test]
+fn test_attach_dispute_evidence_rejects_non_disputed_escrows() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 40_000);
+    client.init(&admin, &treasury, &0);
+    let hash = BytesN::from_array(&env, &[0x44u8; 32]);
+
+    let funded_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[0x82u8; 32]),
+        &1_000,
+    );
+    assert_eq!(
+        client.try_attach_dispute_evidence(&funded_id, &payer, &hash),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_dispute_evidence(&funded_id).len(), 0);
+
+    let disbursed_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[0x83u8; 32]),
+        &1_000,
+    );
+    client.release_to_anchor(&disbursed_id, &payer, &anchor);
+    assert_eq!(
+        client.try_attach_dispute_evidence(&disbursed_id, &payer, &hash),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_dispute_evidence(&disbursed_id).len(), 0);
+
+    let refunded_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[0x84u8; 32]),
+        &1_000,
+    );
+    client.cancel_escrow(&refunded_id, &payer);
+    assert_eq!(
+        client.try_attach_dispute_evidence(&refunded_id, &payer, &hash),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+    assert_eq!(client.get_dispute_evidence(&refunded_id).len(), 0);
+
+    let disputed_id = create_disputed_escrow_for_evidence(
+        &env,
+        &client,
+        &admin,
+        &payer,
+        &beneficiary,
+        &token_client.address,
+    );
+    assert!(client
+        .try_attach_dispute_evidence(&disputed_id, &payer, &hash)
+        .is_ok());
+    assert_eq!(client.get_dispute_evidence(&disputed_id).len(), 1);
+}
+
+#[test]
+fn test_attach_dispute_evidence_rejects_unauthorized_callers() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &0);
+    let escrow_id = create_disputed_escrow_for_evidence(
+        &env,
+        &client,
+        &admin,
+        &payer,
+        &beneficiary,
+        &token_client.address,
+    );
+    let stranger = Address::generate(&env);
+    let hash = BytesN::from_array(&env, &[0x55u8; 32]);
+
+    assert_eq!(
+        client.try_attach_dispute_evidence(&escrow_id, &stranger, &hash),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.get_dispute_evidence(&escrow_id).len(), 0);
+}
+
+#[test]
+fn test_attach_dispute_evidence_caps_at_ten_hashes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &0);
+    let escrow_id = create_disputed_escrow_for_evidence(
+        &env,
+        &client,
+        &admin,
+        &payer,
+        &beneficiary,
+        &token_client.address,
+    );
+
+    let mut last_hash = BytesN::from_array(&env, &[0u8; 32]);
+    for index in 1..=10u8 {
+        let hash = BytesN::from_array(&env, &[index; 32]);
+        assert!(client
+            .try_attach_dispute_evidence(&escrow_id, &payer, &hash)
+            .is_ok());
+        last_hash = hash;
+    }
+
+    let overflow_hash = BytesN::from_array(&env, &[0xEEu8; 32]);
+    assert_eq!(
+        client.try_attach_dispute_evidence(&escrow_id, &beneficiary, &overflow_hash),
+        Err(Ok(EscrowError::TooManyDisbursements))
+    );
+
+    let stored = client.get_dispute_evidence(&escrow_id);
+    assert_eq!(stored.len(), 10);
+    assert_eq!(stored.get(0).unwrap(), BytesN::from_array(&env, &[1u8; 32]));
+    assert_eq!(stored.get(9).unwrap(), last_hash);
+}
+
+#[test]
+fn test_attach_dispute_evidence_requires_initialization_and_existing_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 10_000);
+    let hash = BytesN::from_array(&env, &[0x66u8; 32]);
+
+    assert_eq!(
+        client.try_attach_dispute_evidence(&1, &payer, &hash),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &0);
+    assert_eq!(
+        client.try_attach_dispute_evidence(&99, &payer, &hash),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+    assert_eq!(client.get_dispute_evidence(&99).len(), 0);
+}

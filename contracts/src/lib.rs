@@ -71,6 +71,8 @@ pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
 /// footprint and CPU/memory costs well within Soroban transaction limits.
 pub const MAX_BATCH_SIZE: u32 = 20;
 
+pub const MAX_DISPUTE_EVIDENCE_HASHES: u32 = 10;
+
 /// Canonical namespace topic for standardized indexed escrow lifecycle events (Issue 56).
 pub const EVENT_NAMESPACE_ESCROW: &str = "Escrow";
 /// Standardized action topic for escrow creation events.
@@ -2169,6 +2171,72 @@ impl EscrowGate {
         );
 
         Ok(())
+    }
+
+    pub fn attach_dispute_evidence(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer
+            && caller != record.beneficiary
+            && !Self::check_is_admin(&env, &caller)
+        {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let key = DataKey::DisputeEvidence(escrow_id);
+        let mut evidence: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        if evidence.len() >= MAX_DISPUTE_EVIDENCE_HASHES {
+            return Err(EscrowError::TooManyDisbursements);
+        }
+
+        evidence.push_back(evidence_hash.clone());
+        env.storage().persistent().set(&key, &evidence);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "dispute_evidence_attached"), escrow_id),
+            (caller, evidence_hash),
+        );
+
+        Ok(())
+    }
+
+    pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeEvidence(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env))
     }
 
     /// Propose a mutual settlement split between payer and beneficiary.
