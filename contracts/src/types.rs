@@ -153,6 +153,7 @@ pub enum DataKey {
     SecondaryBeneficiary(u64),
     // Partial dispute settlements with mutual consent (Issue 58)
     SettlementProposal(u64),
+    DisputeEvidence(u64),
     // Cryptographic KYC attestation (Issue 48)
     KycAttestation(Address),
     TrustedKycOracle(BytesN<32>),
