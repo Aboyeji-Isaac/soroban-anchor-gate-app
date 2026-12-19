@@ -3900,6 +3900,81 @@ fn test_secondary_beneficiary_authentication_boundaries() {
 }
 
 #[test]
+fn test_create_escrow_with_params_rejects_invalid_secondary_beneficiary() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &100);
+
+    let invalid_targets = [contract_id.clone(), payer.clone(), beneficiary.clone()];
+    for (idx, invalid_secondary) in invalid_targets.iter().enumerate() {
+        let params = EscrowInitParams {
+            payer: payer.clone(),
+            beneficiary: beneficiary.clone(),
+            token: token_client.address.clone(),
+            amount: 10_000,
+            profile_hash: BytesN::from_array(&env, &[47 + idx as u8; 32]),
+            lock_duration: 100,
+            cancellation_penalty_bps: 0,
+            referrer: None,
+            committed_rate: None,
+            hashlock: None,
+            secondary_beneficiary: Some(invalid_secondary.clone()),
+        };
+        assert_eq!(
+            client.try_create_escrow_with_params(&params),
+            Err(Ok(EscrowError::InvalidDisbursementAmount))
+        );
+    }
+
+    // Rejected calls must not create escrows or move funds.
+    assert_eq!(client.get_counter(), 0);
+    assert_eq!(token_client.balance(&payer), 20_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_set_secondary_beneficiary_rejects_invalid_targets() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &5_000,
+        &BytesN::from_array(&env, &[51; 32]),
+        &100,
+    );
+
+    let invalid_targets = [contract_id.clone(), payer.clone(), beneficiary.clone()];
+    for invalid_secondary in invalid_targets.iter() {
+        assert_eq!(
+            client.try_set_secondary_beneficiary(&escrow_id, &payer, invalid_secondary),
+            Err(Ok(EscrowError::InvalidDisbursementAmount))
+        );
+    }
+    assert_eq!(
+        client.try_get_secondary_beneficiary(&escrow_id),
+        Err(Ok(EscrowError::SecondaryBeneficiaryNotFound))
+    );
+
+    // A valid fallback target is still accepted and persisted.
+    let valid_secondary = Address::generate(&env);
+    assert!(client
+        .try_set_secondary_beneficiary(&escrow_id, &payer, &valid_secondary)
+        .is_ok());
+    assert_eq!(
+        client.get_secondary_beneficiary(&escrow_id),
+        valid_secondary
+    );
+}
+
+#[test]
 fn test_kyc_oracle_trust_and_timestamp_validation() {
     let env = Env::default();
     env.mock_all_auths();
