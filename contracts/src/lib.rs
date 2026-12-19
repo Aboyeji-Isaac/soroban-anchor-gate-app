@@ -781,6 +781,23 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Rejects a secondary beneficiary that would create a circular fallback
+    /// payout: the contract itself, the payer, or the primary beneficiary.
+    fn validate_secondary_beneficiary(
+        env: &Env,
+        payer: &Address,
+        primary_beneficiary: &Address,
+        secondary_beneficiary: &Address,
+    ) -> Result<(), EscrowError> {
+        if *secondary_beneficiary == env.current_contract_address()
+            || *secondary_beneficiary == *payer
+            || *secondary_beneficiary == *primary_beneficiary
+        {
+            return Err(EscrowError::InvalidDisbursementAmount);
+        }
+        Ok(())
+    }
+
     pub fn create_escrow_with_params(
         env: Env,
         params: EscrowInitParams,
@@ -790,6 +807,14 @@ impl EscrowGate {
         }
         if params.committed_rate.is_some_and(|rate| rate <= 0) {
             return Err(EscrowError::ZeroAmount);
+        }
+        if let Some(secondary) = params.secondary_beneficiary.as_ref() {
+            Self::validate_secondary_beneficiary(
+                &env,
+                &params.payer,
+                &params.beneficiary,
+                secondary,
+            )?;
         }
 
         let escrow_id = Self::create_escrow(
@@ -2640,6 +2665,13 @@ impl EscrowGate {
         if record.status != EscrowStatus::Funded {
             return Err(EscrowError::InvalidStatus);
         }
+
+        Self::validate_secondary_beneficiary(
+            &env,
+            &record.payer,
+            &record.beneficiary,
+            &secondary_beneficiary,
+        )?;
 
         let sec_key = DataKey::SecondaryBeneficiary(escrow_id);
         env.storage()
