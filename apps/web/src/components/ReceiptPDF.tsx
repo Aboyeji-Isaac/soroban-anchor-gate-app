@@ -72,13 +72,30 @@ export function receiptFileName(transaction: ReceiptTransaction): string {
   return `soroban-anchor-receipt-${hash}.pdf`;
 }
 
-/** Wraps text into lines of at most `maxChars` characters. */
+/** Wraps text into lines of at most `maxChars` characters, splitting overlong tokens cleanly. */
 export function wrapText(text: string, maxChars: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
+  if (maxChars <= 0) return words;
   const lines: string[] = [];
   let current = "";
 
   for (const word of words) {
+    if (word.length > maxChars) {
+      if (current) {
+        lines.push(current);
+        current = "";
+      }
+      for (let i = 0; i < word.length; i += maxChars) {
+        const chunk = word.slice(i, i + maxChars);
+        if (chunk.length === maxChars) {
+          lines.push(chunk);
+        } else {
+          current = chunk;
+        }
+      }
+      continue;
+    }
+
     const candidate = current ? `${current} ${word}` : word;
     if (candidate.length <= maxChars) {
       current = candidate;
@@ -89,6 +106,11 @@ export function wrapText(text: string, maxChars: number): string[] {
   }
   if (current) lines.push(current);
   return lines;
+}
+
+/** Returns true for 56-character Stellar StrKey public (`G...`) or contract (`C...`) addresses. */
+export function isStellarAddress(value: string): boolean {
+  return /^[GC][A-Z2-7]{55}$/.test(value.trim());
 }
 
 interface PdfLine {
@@ -134,8 +156,11 @@ function receiptLines(transaction: ReceiptTransaction): PdfLine[] {
 
   for (const [label, value] of rows) {
     lines.push({ text: label.toUpperCase(), size: 8, bold: true, gapBefore: 12 });
-    for (const chunk of wrapText(value, 92)) {
-      lines.push({ text: chunk, size: 10, bold: false, gapBefore: 2 });
+    const isLongIdentifier = isStellarAddress(value) || value.length >= 48;
+    const fontSize = isLongIdentifier ? 9 : 10;
+    const maxChars = isLongIdentifier ? 72 : 84;
+    for (const chunk of wrapText(value, maxChars)) {
+      lines.push({ text: chunk, size: fontSize, bold: false, gapBefore: 2 });
     }
   }
 
@@ -247,10 +272,10 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
   const missing = validateReceipt(transaction);
 
   return (
-    <Card className={className}>
+    <Card className={["receipt-pdf max-w-full overflow-hidden", className].filter(Boolean).join(" ")}>
       <CardHeader>
         <div className="flex items-center gap-2">
-          <FileText className="w-4 h-4 text-primary" />
+          <FileText className="w-4 h-4 shrink-0 text-primary" />
           <CardTitle>{RECEIPT_SUBTITLE}</CardTitle>
         </div>
         <CardDescription>
@@ -266,12 +291,21 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
             ["Beneficiary", transaction.beneficiary],
             ["Anchor id", transaction.anchorId],
             ["Amount", `${transaction.amount} ${transaction.token ?? "XLM"}`.trim()],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-xl border border-border p-3">
-              <dt className="text-muted-foreground uppercase">{label}</dt>
-              <dd className="break-all">{value}</dd>
-            </div>
-          ))}
+          ].map(([label, value]) => {
+            const stellarAddress = isStellarAddress(value);
+            return (
+              <div key={label} className="min-w-0 rounded-xl border border-border p-3">
+                <dt className="text-muted-foreground uppercase">{label}</dt>
+                <dd
+                  data-stellar-address={stellarAddress ? "true" : undefined}
+                  title={stellarAddress ? value : undefined}
+                  className="font-mono break-all [overflow-wrap:anywhere]"
+                >
+                  {value}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
         <p className="text-[11px] leading-relaxed text-muted-foreground">
           {RECEIPT_DISCLAIMER}
