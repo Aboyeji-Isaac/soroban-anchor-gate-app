@@ -3062,12 +3062,12 @@ fn test_stream_accrues_per_second_and_caps_withdrawal_at_end() {
     let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &3, &10);
 
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_001);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
-    assert_eq!(client.stream_withdraw(&stream_id), 0);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 0);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_012);
-    assert_eq!(client.stream_withdraw(&stream_id), 24);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 24);
 
     assert_eq!(token_client.balance(&beneficiary), 30);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -3085,7 +3085,7 @@ fn test_terminating_stream_returns_only_unaccrued_capital() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 2_004);
 
     assert_eq!(client.terminate_stream(&stream_id, &payer), 12);
-    assert_eq!(client.stream_withdraw(&stream_id), 8);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 8);
     assert_eq!(token_client.balance(&payer), 92);
     assert_eq!(token_client.balance(&beneficiary), 8);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -3216,4 +3216,294 @@ fn test_oracle_deviation_also_blocks_split_release() {
     assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Disputed);
     assert_eq!(token_client.balance(&recipient), 0);
     assert_eq!(token_client.balance(&contract_id), 10_000);
+}
+
+#[test]
+fn test_set_lock_duration_bounds_requires_admin_and_valid_range() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
+    let non_admin = Address::generate(&env);
+
+    // Uninitialized contract rejects the setter.
+    assert_eq!(
+        client.try_set_lock_duration_bounds(&admin, &100, &1000),
+        Err(Ok(EscrowError::NotInitialized))
+    );
+
+    client.init(&admin, &treasury, &0);
+
+    // Non-admin callers are rejected.
+    assert_eq!(
+        client.try_set_lock_duration_bounds(&non_admin, &100, &1000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Min greater than max is an invalid configuration.
+    assert_eq!(
+        client.try_set_lock_duration_bounds(&admin, &1000, &100),
+        Err(Ok(EscrowError::InvalidLockDurationBounds))
+    );
+
+    assert!(client
+        .try_set_lock_duration_bounds(&admin, &100, &1000)
+        .is_ok());
+}
+
+#[test]
+fn test_create_escrow_enforces_lock_duration_bounds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 1_000_000);
+    client.init(&admin, &treasury, &0);
+    let profile_hash = BytesN::from_array(&env, &[41u8; 32]);
+
+    client.set_lock_duration_bounds(&admin, &100, &1000);
+
+    assert_eq!(
+        client.try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &100,
+            &profile_hash,
+            &99,
+        ),
+        Err(Ok(EscrowError::LockDurationOutOfBounds))
+    );
+    assert_eq!(
+        client.try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &100,
+            &profile_hash,
+            &1001,
+        ),
+        Err(Ok(EscrowError::LockDurationOutOfBounds))
+    );
+
+    let params = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 100,
+        profile_hash: profile_hash.clone(),
+        lock_duration: 50,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+    };
+    assert_eq!(
+        client.try_create_escrow_with_params(&params),
+        Err(Ok(EscrowError::LockDurationOutOfBounds))
+    );
+
+    // Inclusive boundary values are accepted.
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &100,
+            &profile_hash,
+            &100,
+        )
+        .is_ok());
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &100,
+            &profile_hash,
+            &1000,
+        )
+        .is_ok());
+
+    let mut valid_params = params;
+    valid_params.lock_duration = 500;
+    assert!(client
+        .try_create_escrow_with_params(&valid_params)
+        .is_ok());
+}
+
+#[test]
+fn test_lock_duration_bounds_zero_disables_each_side() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 1_000_000);
+    client.init(&admin, &treasury, &0);
+    let profile_hash = BytesN::from_array(&env, &[42u8; 32]);
+
+    // Both bounds disabled: any lock duration is accepted.
+    assert!(client
+        .try_set_lock_duration_bounds(&admin, &0, &0)
+        .is_ok());
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &1,
+        )
+        .is_ok());
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &1_000_000,
+        )
+        .is_ok());
+
+    // Max-only bound: below-min is unrestricted, above-max is rejected.
+    client.set_lock_duration_bounds(&admin, &0, &100);
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &1,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &101,
+        ),
+        Err(Ok(EscrowError::LockDurationOutOfBounds))
+    );
+
+    // Min-only bound: above-max is unrestricted, below-min is rejected.
+    client.set_lock_duration_bounds(&admin, &50, &0);
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &100_000,
+        )
+        .is_ok());
+    assert_eq!(
+        client.try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &10,
+            &profile_hash,
+            &49,
+        ),
+        Err(Ok(EscrowError::LockDurationOutOfBounds))
+    );
+}
+
+#[test]
+fn test_stream_delegate_can_trigger_withdraw_but_funds_go_to_beneficiary() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 100);
+    client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
+    let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &3, &10);
+    let delegate = Address::generate(&env);
+    let outsider = Address::generate(&env);
+
+    // Only the stream beneficiary may configure the delegate.
+    assert_eq!(
+        client.try_set_stream_delegate(&stream_id, &outsider, &Some(delegate.clone())),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    client.set_stream_delegate(&stream_id, &beneficiary, &Some(delegate.clone()));
+
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
+    assert_eq!(client.stream_withdraw(&stream_id, &delegate), 6);
+    assert_eq!(token_client.balance(&delegate), 0);
+    assert_eq!(token_client.balance(&beneficiary), 6);
+
+    // An unrelated caller cannot trigger a withdrawal.
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_003);
+    assert_eq!(
+        client.try_stream_withdraw(&stream_id, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(token_client.balance(&beneficiary), 6);
+
+    // The beneficiary can revoke the delegate.
+    client.set_stream_delegate(&stream_id, &beneficiary, &None::<Address>);
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_004);
+    assert_eq!(
+        client.try_stream_withdraw(&stream_id, &delegate),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
+    assert_eq!(token_client.balance(&beneficiary), 9);
+}
+
+#[test]
+fn test_stream_pause_and_resume_excludes_paused_interval() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 1_000);
+    client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
+    let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &2, &10);
+    let outsider = Address::generate(&env);
+
+    // Only the payer may pause the stream.
+    assert_eq!(
+        client.try_pause_stream(&stream_id, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
+    client.pause_stream(&stream_id, &payer);
+
+    // Repeated pause is rejected.
+    assert_eq!(
+        client.try_pause_stream(&stream_id, &payer),
+        Err(Ok(EscrowError::StreamAlreadyPaused))
+    );
+
+    // Accrued funds up to the pause point remain withdrawable.
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_005);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 4);
+
+    // Only the payer may resume, and only while paused.
+    assert_eq!(
+        client.try_resume_stream(&stream_id, &outsider),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_006);
+    client.resume_stream(&stream_id, &payer);
+    assert_eq!(
+        client.try_resume_stream(&stream_id, &payer),
+        Err(Ok(EscrowError::StreamNotPaused))
+    );
+
+    // Accrual resumes cleanly; the 4-second pause is excluded.
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_007);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 2);
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_020);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 14);
+
+    assert_eq!(token_client.balance(&beneficiary), 20);
+    assert_eq!(token_client.balance(&contract_id), 0);
 }

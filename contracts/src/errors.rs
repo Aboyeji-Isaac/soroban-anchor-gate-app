@@ -32,4 +32,10 @@ pub enum EscrowError {
     // Rate-limiting volume governor (Issue 57)
     HourlyVolumeLimitExceeded = 25,
     InvalidVolumeLimit = 26,
+    // Lock duration bounds (Issue 258)
+    LockDurationOutOfBounds = 27,
+    InvalidLockDurationBounds = 28,
+    // Stream pause controls (Issue 260)
+    StreamAlreadyPaused = 29,
+    StreamNotPaused = 30,
 }
