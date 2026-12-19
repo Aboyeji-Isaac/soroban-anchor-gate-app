@@ -3047,6 +3047,25 @@ impl EscrowGate {
         env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0)
     }
 
+    pub fn preview_payout(env: Env, amount: i128, has_referrer: bool) -> (i128, i128, i128) {
+        let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
+        let (fee_amount, referral_fee) =
+            match Self::compute_fee_and_referrer(amount, fee_bps, has_referrer) {
+                Ok(fees) => fees,
+                Err(_) => {
+                    let fee_amount = amount.saturating_mul(fee_bps as i128) / BPS_DIVISOR;
+                    let referral_fee = if has_referrer {
+                        fee_amount.saturating_mul(20) / 100
+                    } else {
+                        0
+                    };
+                    (fee_amount, referral_fee)
+                }
+            };
+        let payout_amount = amount.saturating_sub(fee_amount);
+        (fee_amount, referral_fee, payout_amount)
+    }
+
     // --- Rate-Limiting Volume Governor (Issue 57) ---
 
     /// Sets the rolling 1-hour volume limit for a specific token.

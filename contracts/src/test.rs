@@ -6396,3 +6396,110 @@ fn test_update_beneficiary_requires_initialization_and_existing_escrow() {
         Err(Ok(EscrowError::EscrowNotFound))
     );
 }
+
+#[test]
+fn test_preview_payout_zero_fee_and_uninitialized_default() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 10_000);
+
+    assert_eq!(client.preview_payout(&9_999, &true), (0, 0, 9_999));
+
+    client.init(&admin, &treasury, &0);
+
+    assert_eq!(client.preview_payout(&10_000, &false), (0, 0, 10_000));
+    assert_eq!(client.preview_payout(&10_001, &true), (0, 0, 10_001));
+    assert_eq!(client.preview_payout(&1, &false), (0, 0, 1));
+}
+
+#[test]
+fn test_preview_payout_odd_stroop_rounding() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &200);
+
+    assert_eq!(client.preview_payout(&9_999, &false), (199, 0, 9_800));
+    assert_eq!(client.preview_payout(&9_999, &true), (199, 39, 9_800));
+    assert_eq!(client.preview_payout(&333, &false), (6, 0, 327));
+    assert_eq!(client.preview_payout(&333, &true), (6, 1, 327));
+    assert_eq!(client.preview_payout(&50, &false), (1, 0, 49));
+    assert_eq!(client.preview_payout(&50, &true), (1, 0, 49));
+    assert_eq!(client.preview_payout(&1, &true), (0, 0, 1));
+    assert_eq!(client.preview_payout(&10_001, &true), (200, 40, 9_801));
+}
+
+#[test]
+fn test_preview_payout_max_fee_bps_boundaries() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &1_000);
+
+    assert_eq!(client.preview_payout(&10_000, &false), (1_000, 0, 9_000));
+    assert_eq!(client.preview_payout(&10_000, &true), (1_000, 200, 9_000));
+    assert_eq!(client.preview_payout(&9_999, &false), (999, 0, 9_000));
+    assert_eq!(client.preview_payout(&9_999, &true), (999, 199, 9_000));
+    assert_eq!(client.preview_payout(&19_999, &true), (1_999, 399, 18_000));
+    assert_eq!(client.preview_payout(&10, &true), (1, 0, 9));
+    assert_eq!(client.preview_payout(&9, &true), (0, 0, 9));
+    assert_eq!(client.preview_payout(&1, &false), (0, 0, 1));
+}
+
+#[test]
+fn test_preview_payout_matches_release_to_anchor_settlement() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 30_000);
+    client.init(&admin, &treasury, &200);
+    let referrer = Address::generate(&env);
+
+    let with_referrer_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 9_999,
+        profile_hash: BytesN::from_array(&env, &[0x91u8; 32]),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: Some(referrer.clone()),
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    let preview_with_referrer = client.preview_payout(&9_999, &true);
+    assert_eq!(preview_with_referrer, (199, 39, 9_800));
+
+    client.release_to_anchor(&with_referrer_id, &payer, &anchor);
+    assert_eq!(token_client.balance(&treasury), 160);
+    assert_eq!(token_client.balance(&referrer), 39);
+    assert_eq!(token_client.balance(&anchor), 9_800);
+    assert_eq!(
+        preview_with_referrer.0,
+        token_client.balance(&treasury) + token_client.balance(&referrer)
+    );
+    assert_eq!(preview_with_referrer.1, token_client.balance(&referrer));
+    assert_eq!(preview_with_referrer.2, token_client.balance(&anchor));
+
+    let without_referrer_id = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary,
+        token: token_client.address.clone(),
+        amount: 9_999,
+        profile_hash: BytesN::from_array(&env, &[0x92u8; 32]),
+        lock_duration: 1_000,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    });
+    let preview_without_referrer = client.preview_payout(&9_999, &false);
+    assert_eq!(preview_without_referrer, (199, 0, 9_800));
+
+    client.release_to_anchor(&without_referrer_id, &payer, &anchor);
+    assert_eq!(token_client.balance(&treasury), 359);
+    assert_eq!(token_client.balance(&anchor), 19_600);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
