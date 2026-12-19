@@ -71,6 +71,8 @@ pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
 /// footprint and CPU/memory costs well within Soroban transaction limits.
 pub const MAX_BATCH_SIZE: u32 = 20;
 
+pub const MAX_DISPUTE_EVIDENCE_HASHES: u32 = 10;
+
 /// Canonical namespace topic for standardized indexed escrow lifecycle events (Issue 56).
 pub const EVENT_NAMESPACE_ESCROW: &str = "Escrow";
 /// Standardized action topic for escrow creation events.
@@ -202,6 +204,18 @@ impl EscrowGate {
             }
         }
         Ok(())
+    }
+
+    fn is_zero_address(env: &Env, address: &Address) -> bool {
+        let zero_account = Address::from_str(
+            env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        );
+        let zero_contract = Address::from_str(
+            env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        );
+        address == &zero_account || address == &zero_contract
     }
 
     /// Persists an `EscrowRecord` after stamping `last_ledger_sequence` with the
@@ -781,6 +795,23 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Rejects a secondary beneficiary that would create a circular fallback
+    /// payout: the contract itself, the payer, or the primary beneficiary.
+    fn validate_secondary_beneficiary(
+        env: &Env,
+        payer: &Address,
+        primary_beneficiary: &Address,
+        secondary_beneficiary: &Address,
+    ) -> Result<(), EscrowError> {
+        if *secondary_beneficiary == env.current_contract_address()
+            || *secondary_beneficiary == *payer
+            || *secondary_beneficiary == *primary_beneficiary
+        {
+            return Err(EscrowError::InvalidDisbursementAmount);
+        }
+        Ok(())
+    }
+
     pub fn create_escrow_with_params(
         env: Env,
         params: EscrowInitParams,
@@ -790,6 +821,14 @@ impl EscrowGate {
         }
         if params.committed_rate.is_some_and(|rate| rate <= 0) {
             return Err(EscrowError::ZeroAmount);
+        }
+        if let Some(secondary) = params.secondary_beneficiary.as_ref() {
+            Self::validate_secondary_beneficiary(
+                &env,
+                &params.payer,
+                &params.beneficiary,
+                secondary,
+            )?;
         }
 
         let escrow_id = Self::create_escrow(
@@ -840,6 +879,61 @@ impl EscrowGate {
         }
 
         Ok(escrow_id)
+    }
+
+    pub fn update_beneficiary(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        new_beneficiary: Address,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        if Self::is_zero_address(&env, &new_beneficiary) {
+            return Err(EscrowError::ZeroAmount);
+        }
+
+        if new_beneficiary == record.beneficiary {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let old_beneficiary = record.beneficiary.clone();
+        record.beneficiary = new_beneficiary.clone();
+        Self::save_escrow_record(&env, escrow_id, &mut record);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "beneficiary_updated"), escrow_id),
+            (old_beneficiary, new_beneficiary),
+        );
+
+        Ok(())
     }
 
     pub fn cancel_escrow(env: Env, escrow_id: u64, payer: Address) -> Result<(), EscrowError> {
@@ -2171,6 +2265,72 @@ impl EscrowGate {
         Ok(())
     }
 
+    pub fn attach_dispute_evidence(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        evidence_hash: BytesN<32>,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Escrow(escrow_id))
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer
+            && caller != record.beneficiary
+            && !Self::check_is_admin(&env, &caller)
+        {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Disputed {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let key = DataKey::DisputeEvidence(escrow_id);
+        let mut evidence: Vec<BytesN<32>> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or_else(|| Vec::new(&env));
+
+        if evidence.len() >= MAX_DISPUTE_EVIDENCE_HASHES {
+            return Err(EscrowError::TooManyDisbursements);
+        }
+
+        evidence.push_back(evidence_hash.clone());
+        env.storage().persistent().set(&key, &evidence);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "dispute_evidence_attached"), escrow_id),
+            (caller, evidence_hash),
+        );
+
+        Ok(())
+    }
+
+    pub fn get_dispute_evidence(env: Env, escrow_id: u64) -> Vec<BytesN<32>> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::DisputeEvidence(escrow_id))
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
     /// Propose a mutual settlement split between payer and beneficiary.
     ///
     /// The payer proposes `payer_bps` (0..=10_000) basis points of the escrow amount
@@ -2640,6 +2800,13 @@ impl EscrowGate {
         if record.status != EscrowStatus::Funded {
             return Err(EscrowError::InvalidStatus);
         }
+
+        Self::validate_secondary_beneficiary(
+            &env,
+            &record.payer,
+            &record.beneficiary,
+            &secondary_beneficiary,
+        )?;
 
         let sec_key = DataKey::SecondaryBeneficiary(escrow_id);
         env.storage()
