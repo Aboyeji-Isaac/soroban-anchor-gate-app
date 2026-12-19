@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
@@ -213,5 +215,210 @@ func TestAPIServer_OpenAPISpecificationEndpoint(t *testing.T) {
 
 	if spec["openapi"] != "3.0.3" {
 		t.Fatalf("expected openapi version '3.0.3', got %v", spec["openapi"])
+	}
+}
+
+func TestAPIServer_RequestIDMiddlewarePropagationAndLogs(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+
+	var logBuf bytes.Buffer
+	srv.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	handler := srv.Handler()
+
+	// 1. Missing inbound header generates a unique X-Request-ID and logs it
+	req1 := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
+
+	reqID1 := rec1.Header().Get(RequestIDHeader)
+	if reqID1 == "" {
+		t.Fatal("expected X-Request-ID response header to be generated")
+	}
+
+	req2 := httptest.NewRequest(http.MethodGet, "/status", nil)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+
+	reqID2 := rec2.Header().Get(RequestIDHeader)
+	if reqID2 == "" {
+		t.Fatal("expected X-Request-ID response header on second request")
+	}
+	if reqID1 == reqID2 {
+		t.Fatalf("expected unique request IDs across requests, got duplicate %q", reqID1)
+	}
+
+	// Verify structured log output recorded both request IDs
+	logOutput := logBuf.String()
+	if !strings.Contains(logOutput, reqID1) || !strings.Contains(logOutput, reqID2) {
+		t.Fatalf("expected structured logs to contain generated request IDs %q and %q, got logs:\n%s", reqID1, reqID2, logOutput)
+	}
+
+	// 2. Inbound X-Request-ID is echoed in response headers and structured logs
+	logBuf.Reset()
+	inboundID := "trace-client-abc-123"
+	reqPropagated := httptest.NewRequest(http.MethodGet, "/escrows/99999", nil)
+	reqPropagated.Header.Set(RequestIDHeader, inboundID)
+	recPropagated := httptest.NewRecorder()
+	handler.ServeHTTP(recPropagated, reqPropagated)
+
+	if got := recPropagated.Header().Get(RequestIDHeader); got != inboundID {
+		t.Fatalf("expected propagated X-Request-ID %q, got %q", inboundID, got)
+	}
+
+	var errResp ErrorResponse
+	if err := json.NewDecoder(recPropagated.Body).Decode(&errResp); err != nil {
+		t.Fatalf("failed to decode ErrorResponse: %v", err)
+	}
+	if errResp.RequestID != inboundID {
+		t.Fatalf("expected ErrorResponse request_id %q, got %q", inboundID, errResp.RequestID)
+	}
+	if !strings.Contains(logBuf.String(), inboundID) {
+		t.Fatalf("expected structured log to include propagated request_id %q, got:\n%s", inboundID, logBuf.String())
+	}
+
+	// 3. Unsafe / control-character inbound header is replaced cleanly
+	reqUnsafe := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqUnsafe.Header.Set(RequestIDHeader, "bad\nid\rwith-control")
+	recUnsafe := httptest.NewRecorder()
+	handler.ServeHTTP(recUnsafe, reqUnsafe)
+
+	sanitizedID := recUnsafe.Header().Get(RequestIDHeader)
+	if sanitizedID == "" || strings.ContainsAny(sanitizedID, "\r\n") {
+		t.Fatalf("expected unsafe X-Request-ID to be replaced cleanly, got %q", sanitizedID)
+	}
+}
+
+func TestAPIServer_StructuredErrorResponses(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+	srv.SetAdminKey("admin-secret")
+
+	var logBuf bytes.Buffer
+	srv.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	handler := srv.Handler()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		headers    map[string]string
+		wantStatus int
+		wantCode   string
+		wantError  string
+	}{
+		{
+			name:       "unauthorized admin pause",
+			method:     http.MethodPost,
+			path:       "/admin/pause",
+			wantStatus: http.StatusUnauthorized,
+			wantCode:   ErrCodeUnauthorized,
+			wantError:  "unauthorized",
+		},
+		{
+			name:       "malformed json body on admin pause",
+			method:     http.MethodPost,
+			path:       "/admin/pause",
+			body:       "{not-json",
+			headers:    map[string]string{"X-API-Key": "admin-secret"},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrCodeBadRequest,
+			wantError:  "bad_request",
+		},
+		{
+			name:       "invalid escrow id",
+			method:     http.MethodGet,
+			path:       "/escrows/",
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrCodeBadRequest,
+			wantError:  "bad_request",
+		},
+		{
+			name:       "missing escrow returns not found",
+			method:     http.MethodGet,
+			path:       "/escrows/404",
+			wantStatus: http.StatusNotFound,
+			wantCode:   ErrCodeNotFound,
+			wantError:  "not_found",
+		},
+		{
+			name:       "unknown route returns json not found",
+			method:     http.MethodGet,
+			path:       "/does-not-exist",
+			wantStatus: http.StatusNotFound,
+			wantCode:   ErrCodeNotFound,
+			wantError:  "not_found",
+		},
+		{
+			name:       "method not allowed on health",
+			method:     http.MethodPost,
+			path:       "/health",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   ErrCodeMethodNotAllowed,
+			wantError:  "method_not_allowed",
+		},
+		{
+			name:       "method not allowed on admin pause",
+			method:     http.MethodGet,
+			path:       "/admin/pause",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   ErrCodeMethodNotAllowed,
+			wantError:  "method_not_allowed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+
+			var req *http.Request
+			if tc.body != "" {
+				req = httptest.NewRequest(tc.method, tc.path, bodyReader)
+			} else {
+				req = httptest.NewRequest(tc.method, tc.path, nil)
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d (body: %s)", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("expected application/json Content-Type, got %q", ct)
+			}
+
+			headerReqID := rec.Header().Get(RequestIDHeader)
+			if headerReqID == "" {
+				t.Fatalf("expected %s header on error response", RequestIDHeader)
+			}
+
+			var resp ErrorResponse
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Fatalf("failed to decode ErrorResponse JSON: %v", err)
+			}
+			if resp.Code != tc.wantCode {
+				t.Fatalf("expected code %q, got %q", tc.wantCode, resp.Code)
+			}
+			if resp.Error != tc.wantError {
+				t.Fatalf("expected error %q, got %q", tc.wantError, resp.Error)
+			}
+			if resp.Message == "" {
+				t.Fatal("expected non-empty error message")
+			}
+			if resp.RequestID != headerReqID {
+				t.Fatalf("expected ErrorResponse.RequestID %q to match header %q", resp.RequestID, headerReqID)
+			}
+		})
 	}
 }
