@@ -100,10 +100,10 @@ export function paginateEscrows(rows: EscrowRow[], page: number, pageSize: numbe
 
 export function escrowRowsToCsv(rows: EscrowRow[]): string {
   const header = "ID,Recipient,Token,Amount,Status,Created At";
-  const escape = (value: string): string =>
-    value.includes(",") || value.includes('"') || value.includes("\n")
-      ? `"${value.replace(/"/g, '""')}"`
-      : value;
+  const escape = (value: string): string => {
+    const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(value) ? "'" + value : value;
+    return /[",\r\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe;
+  };
   const lines = [
     header,
     ...rows.map(
@@ -111,7 +111,7 @@ export function escrowRowsToCsv(rows: EscrowRow[]): string {
         `${escape(row.id)},${escape(row.recipient)},${escape(row.token)},${row.amount},${escape(row.status)},${escape(row.createdAt)}`
     ),
   ];
-  return lines.join("\n");
+  return lines.join("\r\n");
 }
 
 export function downloadCsv(content: string, filename: string): void {
