@@ -288,3 +288,5 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
     </Card>
   );
 }
+
+export default ReceiptPDF;
