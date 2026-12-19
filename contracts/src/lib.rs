@@ -204,6 +204,18 @@ impl EscrowGate {
         Ok(())
     }
 
+    fn is_zero_address(env: &Env, address: &Address) -> bool {
+        let zero_account = Address::from_str(
+            env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        );
+        let zero_contract = Address::from_str(
+            env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        );
+        address == &zero_account || address == &zero_contract
+    }
+
     /// Persists an `EscrowRecord` after stamping `last_ledger_sequence` with the
     /// current Soroban ledger sequence number (Issue 68).
     fn save_escrow_record(env: &Env, escrow_id: u64, record: &mut EscrowRecord) {
@@ -840,6 +852,61 @@ impl EscrowGate {
         }
 
         Ok(escrow_id)
+    }
+
+    pub fn update_beneficiary(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        new_beneficiary: Address,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if caller != record.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if record.status != EscrowStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        if Self::is_zero_address(&env, &new_beneficiary) {
+            return Err(EscrowError::ZeroAmount);
+        }
+
+        if new_beneficiary == record.beneficiary {
+            return Err(EscrowError::InvalidStatus);
+        }
+
+        let old_beneficiary = record.beneficiary.clone();
+        record.beneficiary = new_beneficiary.clone();
+        Self::save_escrow_record(&env, escrow_id, &mut record);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "beneficiary_updated"), escrow_id),
+            (old_beneficiary, new_beneficiary),
+        );
+
+        Ok(())
     }
 
     pub fn cancel_escrow(env: Env, escrow_id: u64, payer: Address) -> Result<(), EscrowError> {
