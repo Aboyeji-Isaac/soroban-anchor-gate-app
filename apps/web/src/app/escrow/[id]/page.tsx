@@ -135,7 +135,8 @@ function Escrow({id}: {id:string}) {
       <PaymentQR destination={data.beneficiary} amount={amount} networkPassphrase={config.networkPassphrase}/></details>}
     {record && !native && <p>Payment QR unavailable without verified asset details.</p>}
     {record && <p>PDF unavailable until the settlement hash, ledger time and anchor are verified.</p>}
-    {record && <ReceiptPDF transaction={{payer:data.payer,beneficiary:data.beneficiary,amount,
+    {record && config && <ReceiptPDF transaction={{payer:data.payer,beneficiary:data.beneficiary,amount,
+      snapshot:{status:record.status,contractId:config.contractId},network:config.networkPassphrase,
       token:native?"XLM":data.token,escrowId:id,transactionHash:"",timestamp:"",anchorId:""}}/>}
     {record && (data.status==="Disputed" || data.lock) &&
       <Button disabled={busy} onClick={()=>act("connect")}>{wallet || "Connect Freighter"}</Button>}
