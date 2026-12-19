@@ -159,7 +159,7 @@ describe("EscrowTable pagination logic", () => {
 describe("EscrowTable CSV export", () => {
   test("produces a header row plus one row per record", () => {
     const csv = escrowRowsToCsv(ROWS);
-    const lines = csv.split("\n");
+    const lines = csv.split("\r\n");
     assert.strictEqual(lines[0], "ID,Recipient,Token,Amount,Status,Created At");
     assert.strictEqual(lines.length, ROWS.length + 1);
   });
@@ -183,4 +183,11 @@ describe("EscrowTable CSV export", () => {
     assert.strictEqual(DEFAULT_SORT.field, "date");
     assert.strictEqual(DEFAULT_SORT.dir, "desc");
   });
+});
+
+test("CSV protects spreadsheet cells and preserves quoted multiline text", () => {
+  for (const prefix of ["=", "+", "-", "@", "  ="]) {
+    const csv = escrowRowsToCsv([{ ...ROWS[0], id: prefix + "1", recipient: 'A,"B"\rC' }]);
+    assert.ok(csv.includes("\r\n'" + prefix + "1,\"A,\"\"B\"\"\rC\","));
+  }
 });

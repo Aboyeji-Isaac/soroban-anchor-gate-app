@@ -337,3 +337,41 @@ describe("Frontend Financial Transaction Flow & Validation", () => {
     );
   });
 });
+
+import { buildProposeSettlementCall, buildAcceptSettlementCall, buildReleaseWithPreimageCall, verifyPreimage } from "./transaction";
+import { scValToNative, xdr } from "@stellar/stellar-sdk";
+
+describe("Escrow actions", () => {
+  const caller = Keypair.random().publicKey();
+  const contract = "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  function decode(op: xdr.Operation) {
+    const body = op.body;
+    if (body.type !== "invokeHostFunction") throw new Error("unexpected operation");
+    const fn = body.invokeHostFunctionOp.hostFunction;
+    if (fn.type !== "hostFunctionTypeInvokeContract") throw new Error("unexpected host function");
+    const invoke = fn.invokeContract;
+    return [new TextDecoder().decode(invoke.functionName.bytes), ...invoke.args.map(v => scValToNative(v))];
+  }
+  test("settlement calls preserve role, id and integer split", () => {
+    for (const pct of [0, 4200, 10000]) {
+      assert.deepStrictEqual(decode(buildProposeSettlementCall(contract, 5n, caller, pct)),
+        ["propose_settlement_by", 5n, caller, pct]);
+    }
+    for (const pct of [-1, 0.1, 10001, NaN]) {
+      assert.throws(() => buildProposeSettlementCall(contract, 5n, caller, pct));
+    }
+    assert.deepStrictEqual(decode(buildAcceptSettlementCall(contract, 5n, caller)), ["accept_settlement_by", 5n, caller]);
+    assert.throws(() => buildAcceptSettlementCall(contract, -1n, caller));
+    assert.throws(() => buildAcceptSettlementCall(contract, 1n << 64n, caller));
+  });
+  test("only exact UTF-8 preimages pass before constructing a release", async () => {
+    const expected = nodeCrypto.createHash("sha256").update("test secret").digest();
+    await assert.rejects(verifyPreimage("test secret ", expected), /does not match/);
+    await assert.rejects(verifyPreimage("", expected));
+    const bytes = await verifyPreimage("test secret", expected);
+    const [method, id, data] = decode(buildReleaseWithPreimageCall(contract, 7n, bytes));
+    assert.strictEqual(method, "release_with_preimage");
+    assert.strictEqual(id, 7n);
+    assert.deepStrictEqual(new Uint8Array(data), bytes);
+  });
+});
