@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import { getAddress, getNetworkDetails, requestAccess, signTransaction } from "@stellar/freighter-api";
 import { rpc } from "@stellar/stellar-sdk";
@@ -11,11 +12,27 @@ import { buildInitialTransaction, simulateAndPrepareTransaction, verifyWalletNet
   buildAcceptSettlementCall, verifyPreimage, buildReleaseWithPreimageCall } from "@/lib/transaction";
 import { DisputeSlider } from "@/components/DisputeSlider";
 import { EscrowTimeline } from "@/components/EscrowTimeline";
-import { ReceiptPDF } from "@/components/ReceiptPDF";
-import { PaymentQR } from "@/components/PaymentQR";
 import { CountdownTimer } from "@/components/CountdownTimer";
 import { Button } from "@/components/ui/button";
 import "./print.css";
+
+const PaymentQR = dynamic(() => import("@/components/PaymentQR"), {
+  ssr: false,
+  loading: () => (
+    <div role="status" aria-live="polite" data-testid="payment-qr-loading" className="text-xs text-muted-foreground animate-pulse">
+      Loading payment QR code...
+    </div>
+  ),
+});
+
+const ReceiptPDF = dynamic(() => import("@/components/ReceiptPDF"), {
+  ssr: false,
+  loading: () => (
+    <div role="status" aria-live="polite" data-testid="receipt-pdf-loading" className="text-xs text-muted-foreground animate-pulse">
+      Loading receipt...
+    </div>
+  ),
+});
 
 function Skeleton() {
   return <div role="status" className="mx-auto max-w-3xl animate-pulse rounded-xl bg-muted p-12">Reading escrow…</div>;

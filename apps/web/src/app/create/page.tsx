@@ -41,6 +41,11 @@ export default function CreateEscrowPage() {
 
   const connect = async () => {
     try {
+      const connected = await isConnected();
+      if (!connected) {
+        setMessage("Freighter wallet extension not found. Please install Freighter from freighter.app.");
+        return;
+      }
       await requestAccess();
       setWallet((await getAddress()).address);
     } catch (e) {
@@ -87,6 +92,10 @@ export default function CreateEscrowPage() {
   };
 
   const submit = async (s: WizardState) => {
+    if (!wallet) {
+      setMessage("Connect your Freighter wallet before signing.");
+      return;
+    }
     setBusy(true);
     try {
       verifyWalletNetwork(await getNetworkDetails(), config.networkPassphrase);

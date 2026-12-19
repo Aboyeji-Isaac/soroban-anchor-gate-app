@@ -87,3 +87,187 @@ test.describe("Soroban Anchor Gate Web Dashboard", () => {
     });
   });
 });
+
+test.describe("Multi-page navigation", () => {
+  test("navigates across dashboard, create wizard, and disputes pages", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.waitForLoadState("networkidle");
+    const primaryNav = page.getByRole("navigation", { name: "Primary" });
+
+    await primaryNav.getByRole("link", { name: "Create Escrow" }).click();
+    await expect(page).toHaveURL(/\/create$/, { timeout: 30_000 });
+    await expect(
+      page.getByRole("heading", { name: "Create Escrow" }),
+    ).toBeVisible();
+
+    await primaryNav.getByRole("link", { name: "Disputes" }).click();
+    await expect(page).toHaveURL(/\/disputes$/, { timeout: 30_000 });
+    await expect(
+      page.getByRole("heading", { name: "Arbiter Dispute Resolution" }),
+    ).toBeVisible();
+
+    await primaryNav.getByRole("link", { name: "Dashboard" }).click();
+    await expect(page).toHaveURL(/\/$/, { timeout: 30_000 });
+    await expect(
+      page.getByRole("heading", { name: /Soroban Anchor Gate/ }),
+    ).toBeVisible();
+  });
+});
+
+test.describe("/create escrow wizard flow", () => {
+  const VALID_RECIPIENT =
+    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  test("validates each step and progresses through all four wizard stages", async ({
+    page,
+  }) => {
+    await page.goto("/create");
+
+    await expect(
+      page.getByRole("heading", { name: "Create Escrow" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("escrow-wizard")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /Connect Freighter/ }),
+    ).toBeVisible();
+
+    // Step 1 validation: empty amount blocks progression
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+    await expect(
+      page.locator('[role="alert"]:not(#__next-route-announcer__)'),
+    ).toBeVisible();
+
+    // Fill valid amount and advance to Step 2
+    await page.locator("#wiz-amount").fill("100");
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+
+    // Step 2 validation: invalid recipient blocks progression
+    await page.getByLabel(/Target anchor \/ recipient address/).fill("invalid");
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+    await expect(
+      page.locator('[role="alert"]:not(#__next-route-announcer__)'),
+    ).toContainText(/valid Stellar public key/);
+
+    // Fill valid recipient and bank routing details, advance to Step 3
+    await page
+      .getByLabel(/Target anchor \/ recipient address/)
+      .fill(VALID_RECIPIENT);
+    await page
+      .getByLabel(/Recipient bank IBAN \/ routing details/)
+      .fill("IBAN: DE89370400440532013000");
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+
+    // Step 3 validation: out-of-range lock duration blocks progression
+    await page.getByLabel(/Timeout \(days\)/).fill("0");
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+    await expect(
+      page.locator('[role="alert"]:not(#__next-route-announcer__)'),
+    ).toContainText(/whole number of days between 1 and 365/);
+
+    // Set valid lock duration and advance to Step 4 Review & Sign
+    await page.getByLabel(/Timeout \(days\)/).fill("7");
+    await page
+      .getByTestId("escrow-wizard")
+      .getByRole("button", { name: "Next" })
+      .click();
+
+    await expect(page.getByText("7 days")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Connect wallet to sign" }),
+    ).toBeDisabled();
+  });
+});
+
+test.describe("/disputes arbiter resolution flow", () => {
+  const VALID_ARBITER =
+    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+  test("validates arbiter address, updates split slider, and executes settlement", async ({
+    page,
+  }) => {
+    await page.goto("/disputes");
+
+    await expect(
+      page.getByRole("heading", { name: "Arbiter Dispute Resolution" }),
+    ).toBeVisible();
+
+    // Submitting without a valid arbiter address triggers validation error
+    await page.getByRole("button", { name: /Execute Settlement/ }).click();
+    await expect(
+      page.locator('[role="alert"]:not(#__next-route-announcer__)'),
+    ).toContainText(/valid arbiter Stellar public key/);
+
+    // Adjust dispute slider and verify split display updates
+    const slider = page.getByRole("slider", {
+      name: /Settlement split percentage for payer/,
+    });
+    await slider.fill("7500");
+    await expect(slider).toHaveAttribute("aria-valuenow", "7500");
+    await expect(page.getByText("75.00%").first()).toBeVisible();
+    await expect(page.getByText("25.00%").first()).toBeVisible();
+
+    // Enter valid arbiter key and submit settlement
+    await page.getByLabel(/Arbiter Stellar Address/).fill(VALID_ARBITER);
+    await page.getByRole("button", { name: /Execute Settlement/ }).click();
+
+    await expect(page.getByText(/resolve_dispute_/)).toBeVisible({
+      timeout: 10000,
+    });
+
+    // Reset restores idle state
+    await page.getByRole("button", { name: "Reset" }).click();
+    await expect(page.getByText("idle", { exact: true })).toBeVisible();
+  });
+});
+
+test.describe("/escrow/[id] detail page and timeline", () => {
+  test("renders the E-001 sample escrow with its lifecycle timeline", async ({
+    page,
+  }) => {
+    await page.goto("/escrow/E-001");
+
+    await expect(
+      page.getByRole("heading", { name: "Escrow E-001" }),
+    ).toBeVisible();
+    await expect(page.getByText(/Demo · sample data only/)).toBeVisible();
+
+    const timeline = page.getByTestId("escrow-timeline");
+    await expect(timeline).toBeVisible();
+    await expect(page.getByTestId("escrow-timeline-svg")).toBeVisible();
+    await expect(page.getByTestId("relay-status")).toBeVisible();
+
+    for (const stepId of [
+      "created",
+      "funded",
+      "processing",
+      "disbursed",
+      "completed",
+    ]) {
+      await expect(page.getByTestId(`timeline-step-${stepId}`)).toBeVisible();
+    }
+
+    // Payment QR and receipt only render for on-chain records, so the sample
+    // page must not load either lazy chunk.
+    await expect(page.getByTestId("payment-qr")).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /Download PDF receipt/ }),
+    ).toHaveCount(0);
+  });
+});
