@@ -15,9 +15,11 @@ import {
   Address,
   Contract,
   Operation,
+  BASE_FEE,
   StrKey,
   TransactionBuilder,
   nativeToScVal,
+  rpc,
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
@@ -28,6 +30,21 @@ import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
 import { escrowInitParamsToScVal } from "./encoding";
 import type { EscrowInitParamsInput } from "./encoding";
+import {
+  disbursementCommitmentsToScVal,
+  scValToEscrowsPaginated,
+  scValToAnchorStake,
+  scValToKycAttestation,
+  scValToSwapRoute,
+  swapRouteToScVal,
+  anchorStakeToScVal,
+} from "./encoding";
+import type {
+  DisbursementCommitment,
+  EscrowEntry,
+  AnchorStake,
+  SwapRoute,
+} from "./encoding";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -99,30 +116,44 @@ export enum EscrowContractState {
  * diagnostic events or simulation failures.
  */
 export enum EscrowError {
-  /** The contract has not been initialized. */
   NotInitialized = 1,
-  /** The contract was already initialized. */
   AlreadyInitialized = 2,
-  /** The caller is not authorized for the requested operation. */
   Unauthorized = 3,
-  /** No escrow exists for the supplied identifier. */
   EscrowNotFound = 4,
-  /** The escrow is not in a state that permits the operation. */
   InvalidStatus = 5,
-  /** The unlock timestamp has not been reached yet. */
   UnlockTimeNotReached = 6,
-  /** The unlock timestamp has already passed. */
   UnlockTimePassed = 7,
-  /** The supplied amount is zero. */
   ZeroAmount = 8,
-  /** Basis points are invalid or do not sum to 10,000. */
   InvalidBps = 9,
-  /** An arithmetic operation overflowed. */
   ArithmeticOverflow = 10,
-  /** The token is not on the contract whitelist. */
   TokenNotWhitelisted = 11,
-  /** The dispute split is invalid. */
   InvalidDisputeSplit = 12,
+  EmptyDisbursement = 13,
+  TooManyDisbursements = 14,
+  InvalidDisbursementAmount = 15,
+  DisbursementMismatch = 16,
+  ClawbackNotAllowed = 17,
+  ProposalNotFound = 18,
+  ProposalAlreadyExecuted = 19,
+  CannotConfirmOwnProposal = 20,
+  AdminAlreadyExists = 21,
+  CannotRemoveLastAdmin = 22,
+  AdminNotFound = 23,
+  MigrationFailed = 24,
+  HourlyVolumeLimitExceeded = 25,
+  InvalidVolumeLimit = 26,
+  ReentrancyDetected = 27,
+  InvalidPreimage = 28,
+  HashlockNotSet = 29,
+  SecondaryBeneficiaryNotFound = 30,
+  InvalidKycSignature = 31,
+  KycAttestationExpired = 32,
+  KycNotVerified = 33,
+  SwapFailed = 34,
+  SlippageExceeded = 35,
+  InsufficientStake = 36,
+  StakeCooldownNotMet = 37,
+  NoStakeFound = 38,
 }
 
 /**
@@ -647,6 +678,16 @@ export class EscrowGateClient {
       | "set_token_whitelist"
       | "is_token_whitelisted"
       | "get_escrow"
+      | "release_split"
+      | "anchor_stake"
+      | "anchor_unstake"
+      | "slash_anchor_stake"
+      | "verify_kyc_attestation"
+      | "declare_swap_route"
+      | "get_escrows_paginated"
+      | "get_anchor_stake"
+      | "get_kyc_attestation"
+      | "get_swap_route"
       | "get_counter"
       | "get_admin"
       | "get_treasury"
@@ -654,6 +695,303 @@ export class EscrowGateClient {
     args: xdr.ScVal[]
   ): xdr.Operation {
     return this.contract.call(method, ...args);
+  }
+
+  /**
+   * Builds arguments for the contract's `release_split` method.
+   */
+  public buildReleaseSplitTx(params: {
+    escrowId: bigint;
+    caller: string;
+    commitments: DisbursementCommitment[];
+  }): xdr.ScVal[] {
+    if (params.escrowId < 0n) {
+      throw new Error("escrowId cannot be negative");
+    }
+    if (!isValidAddress(params.caller)) {
+      throw new Error(`Invalid caller address: ${params.caller}`);
+    }
+    const commitmentsScVal = disbursementCommitmentsToScVal(params.commitments);
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      new Address(params.caller).toScVal(),
+      commitmentsScVal,
+    ];
+  }
+
+  /**
+   * Builds arguments for the contract's `get_escrows_paginated` query.
+   */
+  public buildGetEscrowsPaginatedTx(startId: bigint, limit: number): xdr.ScVal[] {
+    if (startId < 0n) {
+      throw new Error("startId cannot be negative");
+    }
+    if (!Number.isInteger(limit) || limit < 0) {
+      throw new Error("limit must be a non-negative integer");
+    }
+    return [
+      nativeToScVal(startId, { type: "u64" }),
+      nativeToScVal(limit, { type: "u32" }),
+    ];
+  }
+
+  /**
+   * Reads a page of escrow records from the contract via RPC simulation.
+   */
+  public async getEscrowsPaginated(
+    startId: bigint,
+    limit: number,
+    options: { server?: Pick<rpc.Server, "simulateTransaction"> } = {}
+  ): Promise<EscrowEntry[]> {
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const args = this.buildGetEscrowsPaginatedTx(startId, limit);
+    const op = this.buildOperation("get_escrows_paginated", args);
+    const source = new Account(
+      (await import("@stellar/stellar-sdk")).Keypair.random().publicKey(),
+      "0"
+    );
+    const tx = new TransactionBuilder(source, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+    const resp = await server.simulateTransaction(tx);
+    if (!resp || typeof resp !== "object" || "error" in resp) {
+      throw new Error(
+        typeof (resp as any)?.error === "string"
+          ? (resp as any).error
+          : "Simulation failed"
+      );
+    }
+    const retval = (resp as any).result?.retval;
+    if (!retval) throw new Error("Missing simulation result");
+    return scValToEscrowsPaginated(retval as xdr.ScVal);
+  }
+
+  /**
+   * Async generator yielding all escrow entries in pages.
+   */
+  public async *iterateAllEscrows(
+    pageSize: number = 50,
+    options: { server?: Pick<rpc.Server, "simulateTransaction"> } = {}
+  ): AsyncIterableIterator<EscrowEntry> {
+    let cursor = 1n;
+    while (true) {
+      const page = await this.getEscrowsPaginated(cursor, pageSize, options);
+      if (page.length === 0) break;
+      for (const entry of page) yield entry;
+      const last = page[page.length - 1];
+      cursor = last.escrowId + 1n;
+      if (page.length < pageSize) break;
+    }
+  }
+
+  /**
+   * Builds arguments for the contract's `anchor_stake` method.
+   */
+  public buildAnchorStakeTx(params: {
+    anchor: string;
+    token: string;
+    amount: bigint;
+  }): xdr.ScVal[] {
+    if (!isValidAddress(params.anchor)) throw new Error(`Invalid anchor address: ${params.anchor}`);
+    if (!isValidAddress(params.token)) throw new Error(`Invalid token address: ${params.token}`);
+    if (params.amount <= 0n) throw new Error("amount must be greater than zero");
+    return [
+      new Address(params.anchor).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.amount, { type: "i128" }),
+    ];
+  }
+
+  public buildAnchorUnstakeTx(params: { anchor: string; token: string }): xdr.ScVal[] {
+    if (!isValidAddress(params.anchor)) throw new Error(`Invalid anchor address: ${params.anchor}`);
+    if (!isValidAddress(params.token)) throw new Error(`Invalid token address: ${params.token}`);
+    return [new Address(params.anchor).toScVal(), new Address(params.token).toScVal()];
+  }
+
+  public buildSlashAnchorStakeTx(params: {
+    caller: string;
+    anchor: string;
+    slashAmount: bigint;
+    token: string;
+    slashRecipient: string;
+  }): xdr.ScVal[] {
+    if (!isValidAddress(params.caller)) throw new Error(`Invalid caller address: ${params.caller}`);
+    if (!isValidAddress(params.anchor)) throw new Error(`Invalid anchor address: ${params.anchor}`);
+    if (!isValidAddress(params.token)) throw new Error(`Invalid token address: ${params.token}`);
+    if (!isValidAddress(params.slashRecipient)) throw new Error(`Invalid slash recipient: ${params.slashRecipient}`);
+    if (params.slashAmount <= 0n) throw new Error("slashAmount must be greater than zero");
+    return [
+      new Address(params.caller).toScVal(),
+      new Address(params.anchor).toScVal(),
+      nativeToScVal(params.slashAmount, { type: "i128" }),
+      new Address(params.token).toScVal(),
+      new Address(params.slashRecipient).toScVal(),
+    ];
+  }
+
+  public buildGetAnchorStakeTx(anchor: string): xdr.ScVal[] {
+    if (!isValidAddress(anchor)) throw new Error(`Invalid anchor address: ${anchor}`);
+    return [new Address(anchor).toScVal()];
+  }
+
+  public async getAnchorStake(
+    anchor: string,
+    options: { server?: Pick<rpc.Server, "simulateTransaction"> } = {}
+  ): Promise<AnchorStake> {
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, {
+        allowHttp: this.config.rpcUrl.startsWith("http://"),
+      });
+    const args = this.buildGetAnchorStakeTx(anchor);
+    const op = this.buildOperation("get_anchor_stake", args);
+    const { Keypair } = await import("@stellar/stellar-sdk");
+    const source = Keypair.random().publicKey();
+    const acct = new Account(source, "0");
+    const tx = new TransactionBuilder(acct, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+    const resp = await server.simulateTransaction(tx);
+    if (!resp || typeof resp !== "object" || "error" in resp) {
+      throw new Error(typeof (resp as any)?.error === "string" ? (resp as any).error : "Simulation failed");
+    }
+    const retval = (resp as any).result?.retval;
+    if (!retval) throw new Error("Missing simulation result");
+    return scValToAnchorStake(retval as xdr.ScVal);
+  }
+
+  public buildVerifyKycAttestationTx(params: {
+    user: string;
+    profileHashHex: string;
+    attestedAt: bigint;
+    signatureHex: string;
+    oraclePublicKeyHex: string;
+  }): xdr.ScVal[] {
+    if (!isValidAddress(params.user)) throw new Error(`Invalid user address: ${params.user}`);
+    if (!/^[0-9a-fA-F]{64}$/.test(params.profileHashHex)) {
+      throw new Error("profileHash must be exactly 32 bytes (64 hex characters)");
+    }
+    if (!/^[0-9a-fA-F]{128}$/.test(params.signatureHex)) {
+      throw new Error("signature must be exactly 64 bytes (128 hex characters)");
+    }
+    if (!/^[0-9a-fA-F]{64}$/.test(params.oraclePublicKeyHex)) {
+      throw new Error("oraclePublicKey must be exactly 32 bytes (64 hex characters)");
+    }
+    return [
+      new Address(params.user).toScVal(),
+      xdr.ScVal.scvBytes(Buffer.from(params.profileHashHex, "hex")),
+      nativeToScVal(params.attestedAt, { type: "u64" }),
+      xdr.ScVal.scvBytes(Buffer.from(params.signatureHex, "hex")),
+      xdr.ScVal.scvBytes(Buffer.from(params.oraclePublicKeyHex, "hex")),
+    ];
+  }
+
+  public buildGetKycAttestationTx(user: string): xdr.ScVal[] {
+    if (!isValidAddress(user)) throw new Error(`Invalid user address: ${user}`);
+    return [new Address(user).toScVal()];
+  }
+
+  public async getKycAttestation(
+    user: string,
+    options: { server?: Pick<rpc.Server, "simulateTransaction"> } = {}
+  ): Promise<{ profileHashHex: string; oraclePublicKeyHex: string; attestedAt: bigint }> {
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, { allowHttp: this.config.rpcUrl.startsWith("http://") });
+    const args = this.buildGetKycAttestationTx(user);
+    const op = this.buildOperation("get_kyc_attestation", args);
+    const { Keypair } = await import("@stellar/stellar-sdk");
+    const source = Keypair.random().publicKey();
+    const acct = new Account(source, "0");
+    const tx = new TransactionBuilder(acct, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+    const resp = await server.simulateTransaction(tx);
+    if (!resp || typeof resp !== "object" || "error" in resp) {
+      throw new Error(typeof (resp as any)?.error === "string" ? (resp as any).error : "Simulation failed");
+    }
+    const retval = (resp as any).result?.retval;
+    if (!retval) throw new Error("Missing simulation result");
+    const decoded = scValToKycAttestation(retval as xdr.ScVal);
+    return {
+      profileHashHex: decoded.profileHashHex,
+      oraclePublicKeyHex: decoded.oraclePublicKeyHex,
+      attestedAt: decoded.attestedAt,
+    };
+  }
+
+  public buildDeclareSwapRouteTx(params: {
+    caller: string;
+    escrowId: bigint;
+    route: SwapRoute;
+  }): xdr.ScVal[] {
+    if (!isValidAddress(params.caller)) throw new Error(`Invalid caller address: ${params.caller}`);
+    if (params.escrowId < 0n) throw new Error("escrowId cannot be negative");
+    if (params.route.tokenPath.length < 2) throw new Error("tokenPath must have at least 2 entries");
+    if (params.route.minReturnAmount <= 0n) throw new Error("minReturnAmount must be greater than zero");
+    return [
+      new Address(params.caller).toScVal(),
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      swapRouteToScVal(params.route),
+    ];
+  }
+
+  public buildGetSwapRouteTx(escrowId: bigint): xdr.ScVal[] {
+    if (escrowId < 0n) throw new Error("escrowId cannot be negative");
+    return [nativeToScVal(escrowId, { type: "u64" })];
+  }
+
+  public async getSwapRoute(
+    escrowId: bigint,
+    options: { server?: Pick<rpc.Server, "simulateTransaction"> } = {}
+  ): Promise<SwapRoute> {
+    const server =
+      options.server ??
+      new rpc.Server(this.config.rpcUrl, { allowHttp: this.config.rpcUrl.startsWith("http://") });
+    const args = this.buildGetSwapRouteTx(escrowId);
+    const op = this.buildOperation("get_swap_route", args);
+    const { Keypair } = await import("@stellar/stellar-sdk");
+    const source = Keypair.random().publicKey();
+    const acct = new Account(source, "0");
+    const tx = new TransactionBuilder(acct, {
+      fee: BASE_FEE,
+      networkPassphrase: this.config.networkPassphrase,
+    })
+      .addOperation(op)
+      .setTimeout(30)
+      .build();
+    const resp = await server.simulateTransaction(tx);
+    if (!resp || typeof resp !== "object" || "error" in resp) {
+      throw new Error(typeof (resp as any)?.error === "string" ? (resp as any).error : "Simulation failed");
+    }
+    const retval = (resp as any).result?.retval;
+    if (!retval) throw new Error("Missing simulation result");
+    return scValToSwapRoute(retval as xdr.ScVal);
+  }
+
+  /**
+   * Helper: remaining cooldown seconds for an anchor stake.
+   */
+  public getAnchorStakeCooldownRemaining(stake: AnchorStake, now: bigint): bigint {
+    const cooldownEnd = stake.stakedAt + 14n * 24n * 3600n;
+    if (now >= cooldownEnd) return 0n;
+    return cooldownEnd - now;
   }
 
   /**
