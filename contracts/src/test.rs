@@ -1375,6 +1375,225 @@ fn test_release_split_emits_per_leg_tracking_events() {
 }
 
 // ============================================================================
+// Issue #256 — Payer and beneficiary escrow ID indexes
+// ============================================================================
+
+#[test]
+fn test_escrow_indexes_return_created_ids_for_payer_and_beneficiary() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, payer) = setup_many_escrows(&env, 5);
+    let beneficiary = client.get_escrow(&1).beneficiary;
+
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &0, &5),
+        vec![&env, 1u64, 2, 3, 4, 5]
+    );
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&beneficiary, &0, &5),
+        vec![&env, 1u64, 2, 3, 4, 5]
+    );
+}
+
+#[test]
+fn test_escrow_indexes_handle_zero_limit_and_out_of_range_offsets() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, payer) = setup_many_escrows(&env, 3);
+    let beneficiary = client.get_escrow(&1).beneficiary;
+
+    assert_eq!(client.get_escrows_by_payer(&payer, &0, &0).len(), 0);
+    assert_eq!(
+        client
+            .get_escrows_by_beneficiary(&beneficiary, &0, &0)
+            .len(),
+        0
+    );
+    assert_eq!(client.get_escrows_by_payer(&payer, &3, &5).len(), 0);
+    assert_eq!(
+        client
+            .get_escrows_by_beneficiary(&beneficiary, &3, &5)
+            .len(),
+        0
+    );
+    assert_eq!(
+        client
+            .get_escrows_by_payer(&payer, &u64::MAX, &u32::MAX)
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn test_escrow_indexes_support_offsets_and_page_boundaries() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let total = u64::from(MAX_PAGE_SIZE) + 5;
+    let (client, _, payer) = setup_many_escrows(&env, total);
+    let beneficiary = client.get_escrow(&1).beneficiary;
+
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &2, &3),
+        vec![&env, 3u64, 4, 5]
+    );
+
+    let first_page = client.get_escrows_by_payer(&payer, &0, &MAX_PAGE_SIZE);
+    assert_eq!(first_page.len(), MAX_PAGE_SIZE);
+    assert_eq!(first_page.first().unwrap(), 1);
+    assert_eq!(first_page.last().unwrap(), u64::from(MAX_PAGE_SIZE));
+
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &u64::from(MAX_PAGE_SIZE), &10),
+        vec![
+            &env,
+            (u64::from(MAX_PAGE_SIZE) + 1),
+            (u64::from(MAX_PAGE_SIZE) + 2),
+            (u64::from(MAX_PAGE_SIZE) + 3),
+            (u64::from(MAX_PAGE_SIZE) + 4),
+            (u64::from(MAX_PAGE_SIZE) + 5),
+        ]
+    );
+
+    assert_eq!(
+        client
+            .get_escrows_by_beneficiary(&beneficiary, &0, &u32::MAX)
+            .len(),
+        MAX_PAGE_SIZE
+    );
+}
+
+#[test]
+fn test_escrow_indexes_clamp_limit_to_hard_maximum() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let total = u64::from(MAX_PAGE_SIZE) + 10;
+    let (client, _, payer) = setup_many_escrows(&env, total);
+
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &0, &u32::MAX).len(),
+        MAX_PAGE_SIZE
+    );
+    assert_eq!(
+        client
+            .get_escrows_by_payer(&payer, &0, &(MAX_PAGE_SIZE + 1))
+            .len(),
+        MAX_PAGE_SIZE
+    );
+    assert_eq!(
+        client
+            .get_escrows_by_payer(&payer, &u64::from(MAX_PAGE_SIZE), &10)
+            .len(),
+        10
+    );
+}
+
+#[test]
+fn test_escrow_indexes_include_batch_created_escrows() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, payer, _, _, token_client, _) = setup_test_env(&env, 30_000);
+    client.init(&admin, &treasury, &0);
+
+    let beneficiary_one = Address::generate(&env);
+    let beneficiary_two = Address::generate(&env);
+    let beneficiary_three = Address::generate(&env);
+
+    let items = vec![
+        &env,
+        make_batch_init_param(
+            &env,
+            &payer,
+            &beneficiary_one,
+            &token_client.address,
+            1_000,
+            1,
+        ),
+        make_batch_init_param(
+            &env,
+            &payer,
+            &beneficiary_two,
+            &token_client.address,
+            1_000,
+            2,
+        ),
+        make_batch_init_param(
+            &env,
+            &payer,
+            &beneficiary_three,
+            &token_client.address,
+            1_000,
+            3,
+        ),
+    ];
+
+    assert_eq!(client.batch_create_escrows(&items), vec![&env, 1u64, 2, 3]);
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &0, &10),
+        vec![&env, 1u64, 2, 3]
+    );
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&beneficiary_one, &0, &10),
+        vec![&env, 1u64]
+    );
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&beneficiary_two, &0, &10),
+        vec![&env, 2u64]
+    );
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&beneficiary_three, &0, &10),
+        vec![&env, 3u64]
+    );
+}
+
+#[test]
+fn test_escrow_beneficiary_index_filters_reassigned_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, payer, old_beneficiary, _, token_client, _) =
+        setup_test_env(&env, 30_000);
+    client.init(&admin, &treasury, &0);
+
+    let first_id = client.create_escrow(
+        &payer,
+        &old_beneficiary,
+        &token_client.address,
+        &1_000,
+        &BytesN::from_array(&env, &[0x31; 32]),
+        &0,
+    );
+    let second_id = client.create_escrow(
+        &payer,
+        &old_beneficiary,
+        &token_client.address,
+        &1_000,
+        &BytesN::from_array(&env, &[0x32; 32]),
+        &0,
+    );
+
+    let new_beneficiary = Address::generate(&env);
+    client.update_beneficiary(&first_id, &payer, &new_beneficiary);
+
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&old_beneficiary, &0, &10),
+        vec![&env, second_id]
+    );
+    assert_eq!(
+        client.get_escrows_by_beneficiary(&new_beneficiary, &0, &10),
+        vec![&env, first_id]
+    );
+    assert_eq!(
+        client.get_escrows_by_payer(&payer, &0, &10),
+        vec![&env, first_id, second_id]
+    );
+}
+
+// ============================================================================
 // Issue #72 — Paginated, immutable audit-trail export
 // ============================================================================
 

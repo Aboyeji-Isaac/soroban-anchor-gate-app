@@ -165,6 +165,11 @@ pub enum DataKey {
     // Merkle-proof beneficiary whitelist (Issue 54)
     BeneficiaryMerkleRoot,
     CorridorMerkleRoot(Address),
+    // Bounded payer and beneficiary escrow ID indexes (Issue 256)
+    EscrowPayerIndex(Address, u64),
+    EscrowBeneficiaryIndex(Address, u64),
+    EscrowPayerIndexCount(Address),
+    EscrowBeneficiaryIndexCount(Address),
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.
