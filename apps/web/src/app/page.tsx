@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import dynamic from "next/dynamic";
 import {
   isConnected,
   requestAccess,
@@ -24,8 +25,11 @@ import {
   Scale,
   Coins,
   History,
+  Table,
 } from "lucide-react";
 import { SorobanAnchorLogo } from "@/components/Logo";
+import { EscrowTable } from "@/components/EscrowTable";
+import type { EscrowRow } from "@/components/EscrowTable";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -35,8 +39,22 @@ import {
   CardContent,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { MobileNav } from "@/components/MobileNav";
-import { PaymentQR } from "@/components/PaymentQR";
+import { DesktopNav, MobileNav } from "@/components/MobileNav";
+import { handleHorizontalButtonKeyDown } from "@/lib/a11y";
+
+const PaymentQR = dynamic(() => import("@/components/PaymentQR"), {
+  ssr: false,
+  loading: () => (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="payment-qr-loading"
+      className="rounded-2xl border border-border bg-card p-4 text-xs text-muted-foreground animate-pulse"
+    >
+      Loading payment QR code...
+    </div>
+  ),
+});
 import {
   SimulationModal,
   runPreflightSimulation,
@@ -66,6 +84,49 @@ export type EscrowStatusState =
   | "pending"
   | "confirmed"
   | "failed";
+
+const SAMPLE_ESCROWS: EscrowRow[] = [
+  {
+    id: "E-001",
+    recipient: "GAAAAA1111111111111111111111111111111111111111111111111111",
+    token: "XLM",
+    amount: 1000,
+    status: "Funded",
+    createdAt: "2026-01-10T10:00:00Z",
+  },
+  {
+    id: "E-002",
+    recipient: "GBBBBB2222222222222222222222222222222222222222222222222222",
+    token: "USDC",
+    amount: 500,
+    status: "Disbursed",
+    createdAt: "2026-01-15T12:00:00Z",
+  },
+  {
+    id: "E-003",
+    recipient: "GCCCCC3333333333333333333333333333333333333333333333333333",
+    token: "XLM",
+    amount: 2000,
+    status: "Disputed",
+    createdAt: "2026-02-01T09:00:00Z",
+  },
+  {
+    id: "E-004",
+    recipient: "GDDDDD4444444444444444444444444444444444444444444444444444",
+    token: "USDC",
+    amount: 750,
+    status: "Refunded",
+    createdAt: "2026-02-05T14:00:00Z",
+  },
+  {
+    id: "E-005",
+    recipient: "GEEEEE5555555555555555555555555555555555555555555555555555",
+    token: "XLM",
+    amount: 1500,
+    status: "Funded",
+    createdAt: "2026-03-01T08:00:00Z",
+  },
+];
 
 export default function HomePage() {
   const config = getAppConfig();
@@ -384,17 +445,22 @@ export default function HomePage() {
             <SorobanAnchorLogo size={42} />
           </div>
 
+          <DesktopNav />
+
           <div className="flex items-center gap-4">
             {walletAddress ? (
-              <div className="flex items-center gap-2 bg-input border border-border px-4 py-2 rounded-xl text-xs font-mono text-primary">
-                <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
+              <div
+                aria-label={`Connected wallet ${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`}
+                className="flex items-center gap-2 bg-input border border-border px-4 py-2 rounded-xl text-xs font-mono text-primary"
+              >
+                <span className="w-2 h-2 rounded-full bg-primary animate-pulse" aria-hidden="true" />
                 <span>
                   {walletAddress.slice(0, 6)}...{walletAddress.slice(-4)}
                 </span>
               </div>
             ) : (
-              <Button onClick={handleConnectWallet} disabled={loading}>
-                <Wallet className="w-4 h-4 mr-2" />
+              <Button type="button" onClick={handleConnectWallet} disabled={loading}>
+                <Wallet className="w-4 h-4 mr-2" aria-hidden="true" />
                 <span>{loading ? "Connecting..." : "Connect Freighter"}</span>
               </Button>
             )}
@@ -403,7 +469,7 @@ export default function HomePage() {
       </header>
 
       {/* Main Body */}
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8 flex-1 w-full">
+      <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 py-8 space-y-8 flex-1 w-full">
         {/* Network & Contract Banner */}
         <div className="relative overflow-hidden rounded-2xl border border-border bg-gradient-to-r from-card via-card/95 to-accent/30 p-6 shadow-sm">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 relative z-10">
@@ -428,10 +494,11 @@ export default function HomePage() {
                   href={`https://stellar.expert/explorer/testnet/contract/${config.contractId}`}
                   target="_blank"
                   rel="noreferrer"
+                  aria-label={`View authoritative contract ${config.contractId.slice(0, 16)}...${config.contractId.slice(-8)} on Stellar Expert (opens in new tab)`}
                   className="font-mono text-brand-gate hover:underline inline-flex items-center gap-1"
                 >
                   {config.contractId.slice(0, 16)}...{config.contractId.slice(-8)}
-                  <ExternalLink className="w-3 h-3" />
+                  <ExternalLink className="w-3 h-3" aria-hidden="true" />
                 </a>
               </p>
             </div>
@@ -454,27 +521,37 @@ export default function HomePage() {
         </div>
 
         {/* Navigation Tabs */}
-        <div className="flex border-b border-border overflow-x-auto overscroll-x-contain">
+        <div role="region" aria-label="Escrow workspace mode" className="flex border-b border-border overflow-x-auto overscroll-x-contain">
           <button
+            id="escrow-tab-create"
+            type="button"
+            aria-pressed={activeTab === "create"}
+            aria-controls="escrow-panel-create"
             onClick={() => setActiveTab("create")}
-            className={`min-h-12 shrink-0 pb-3 px-4 sm:px-6 font-semibold text-sm transition-all border-b-2 flex items-center gap-2 ${
+            onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["create", "manage"] as const, activeTab, setActiveTab)}
+            className={`min-h-12 shrink-0 pb-3 px-4 sm:px-6 font-semibold text-sm transition-all border-b-2 flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
               activeTab === "create"
                 ? "border-primary text-primary"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            <Lock className="w-4 h-4" />
+            <Lock className="w-4 h-4" aria-hidden="true" />
             <span>Deposit Milestone Escrow</span>
           </button>
           <button
+            id="escrow-tab-manage"
+            type="button"
+            aria-pressed={activeTab === "manage"}
+            aria-controls="escrow-panel-manage"
             onClick={() => setActiveTab("manage")}
-            className={`min-h-12 shrink-0 pb-3 px-4 sm:px-6 font-semibold text-sm transition-all border-b-2 flex items-center gap-2 ${
+            onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["create", "manage"] as const, activeTab, setActiveTab)}
+            className={`min-h-12 shrink-0 pb-3 px-4 sm:px-6 font-semibold text-sm transition-all border-b-2 flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
               activeTab === "manage"
                 ? "border-primary text-primary"
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            <History className="w-4 h-4" />
+            <History className="w-4 h-4" aria-hidden="true" />
             <span>Manage Escrow (Release / Refund / Dispute)</span>
           </button>
         </div>
@@ -483,11 +560,11 @@ export default function HomePage() {
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
           {activeTab === "create" ? (
             /* Create Escrow Form */
-            <Card className="lg:col-span-2">
+            <Card id="escrow-panel-create" className="lg:col-span-2">
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-lg bg-primary/10 text-primary border border-primary/20">
-                    <Lock className="w-5 h-5" />
+                    <Lock className="w-5 h-5" aria-hidden="true" />
                   </div>
                   <div>
                     <CardTitle>Deposit Milestone Escrow</CardTitle>
@@ -500,10 +577,11 @@ export default function HomePage() {
               <CardContent>
                 <form onSubmit={handleCreateEscrow} className="space-y-5">
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    <label htmlFor="create-beneficiary" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                       Beneficiary Stellar Public Key
                     </label>
                     <Input
+                      id="create-beneficiary"
                       type="text"
                       placeholder="G..."
                       value={beneficiary}
@@ -515,15 +593,17 @@ export default function HomePage() {
 
                   {/* Token Preset Selector */}
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
-                      <Coins className="w-3.5 h-3.5" />
+                    <span id="create-token-preset-label" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider flex items-center gap-1">
+                      <Coins className="w-3.5 h-3.5" aria-hidden="true" />
                       Select Token Asset
-                    </label>
-                    <div className="flex gap-2">
+                    </span>
+                    <div role="group" aria-labelledby="create-token-preset-label" className="flex gap-2">
                       <button
                         type="button"
+                        aria-pressed={tokenPreset === "xlm"}
                         onClick={() => handleTokenPresetChange("xlm")}
-                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["xlm", "usdc", "custom"] as const, tokenPreset, handleTokenPresetChange)}
+                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           tokenPreset === "xlm"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -533,8 +613,10 @@ export default function HomePage() {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={tokenPreset === "usdc"}
                         onClick={() => handleTokenPresetChange("usdc")}
-                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["xlm", "usdc", "custom"] as const, tokenPreset, handleTokenPresetChange)}
+                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           tokenPreset === "usdc"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -544,8 +626,10 @@ export default function HomePage() {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={tokenPreset === "custom"}
                         onClick={() => handleTokenPresetChange("custom")}
-                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["xlm", "usdc", "custom"] as const, tokenPreset, handleTokenPresetChange)}
+                        className={`flex-1 py-2 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           tokenPreset === "custom"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -558,10 +642,11 @@ export default function HomePage() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                     <div className="space-y-2">
-                      <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                      <label htmlFor="create-amount" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                         Amount (Tokens)
                       </label>
                       <Input
+                        id="create-amount"
                         type="number"
                         step="0.0000001"
                         placeholder="100.00"
@@ -572,10 +657,11 @@ export default function HomePage() {
                     </div>
 
                     <div className="space-y-2">
-                      <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                      <label htmlFor="create-lock-days" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                         Lock Duration (Days)
                       </label>
                       <Input
+                        id="create-lock-days"
                         type="number"
                         placeholder="7"
                         value={lockDurationDays}
@@ -585,20 +671,25 @@ export default function HomePage() {
                     </div>
 
                     <div className="space-y-2">
-                      <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                      <span id="create-fee-label" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider block">
                         Est. Protocol Fee (2.0%)
-                      </label>
-                      <div className="h-11 flex items-center px-4 rounded-xl border border-border bg-muted/40 font-mono text-sm text-muted-foreground">
+                      </span>
+                      <output
+                        htmlFor="create-amount"
+                        aria-labelledby="create-fee-label"
+                        className="h-11 flex items-center px-4 rounded-xl border border-border bg-muted/40 font-mono text-sm text-muted-foreground"
+                      >
                         {amount ? `${protocolFeeEst} tokens` : "0.00 tokens"}
-                      </div>
+                      </output>
                     </div>
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    <label htmlFor="create-token-address" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                       SAC Token Contract Address
                     </label>
                     <Input
+                      id="create-token-address"
                       type="text"
                       value={tokenAddress}
                       onChange={(e) => setTokenAddress(e.target.value)}
@@ -608,17 +699,19 @@ export default function HomePage() {
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    <label htmlFor="create-routing-info" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                       Off-Ramp Target (SEP-9 / SEP-31 Banking Coordinates)
                     </label>
                     <Input
+                      id="create-routing-info"
                       type="text"
                       placeholder="e.g. IBAN: DE89370400440532013000 / Sort Code: 04-00-04"
                       value={routingInfo}
                       onChange={(e) => setRoutingInfo(e.target.value)}
+                      aria-describedby="create-routing-hint"
                       required
                     />
-                    <p className="text-xs text-muted-foreground">
+                    <p id="create-routing-hint" className="text-xs text-muted-foreground">
                       This routing info is deterministically hashed into a 32-byte identifier (
                       <code className="text-primary font-mono">profile_hash</code>) onchain via SHA-256. Raw PII is never stored onchain.
                     </p>
@@ -651,31 +744,31 @@ export default function HomePage() {
                   >
                     {txState === "preparing" && (
                       <>
-                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" aria-hidden="true" />
                         <span>Preparing Profile Hash...</span>
                       </>
                     )}
                     {txState === "simulating" && (
                       <>
-                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" aria-hidden="true" />
                         <span>Simulating Soroban Transaction...</span>
                       </>
                     )}
                     {txState === "awaiting-signature" && (
                       <>
-                        <FileCheck className="w-4 h-4 mr-2 animate-bounce" />
+                        <FileCheck className="w-4 h-4 mr-2 animate-bounce" aria-hidden="true" />
                         <span>Awaiting Freighter Signature...</span>
                       </>
                     )}
                     {txState === "submitting" && (
                       <>
-                        <Send className="w-4 h-4 mr-2 animate-pulse" />
+                        <Send className="w-4 h-4 mr-2 animate-pulse" aria-hidden="true" />
                         <span>Submitting to Testnet RPC...</span>
                       </>
                     )}
                     {txState === "pending" && (
                       <>
-                        <Clock className="w-4 h-4 mr-2 animate-spin" />
+                        <Clock className="w-4 h-4 mr-2 animate-spin" aria-hidden="true" />
                         <span>Authoritatively Polling Confirmation...</span>
                       </>
                     )}
@@ -685,7 +778,7 @@ export default function HomePage() {
                       txState === "wallet-required") && (
                       <>
                         <span>Initialize Escrow on Testnet</span>
-                        <ArrowRight className="w-4 h-4 ml-2" />
+                        <ArrowRight className="w-4 h-4 ml-2" aria-hidden="true" />
                       </>
                     )}
                   </Button>
@@ -694,6 +787,8 @@ export default function HomePage() {
                 {/* Status Semantics Banner */}
                 {statusMessage && (
                   <div
+                    role={txState === "failed" || txState === "wallet-required" ? "alert" : "status"}
+                    aria-live={txState === "failed" || txState === "wallet-required" ? "assertive" : "polite"}
                     className={`mt-5 p-4 rounded-xl border text-sm flex items-start gap-3 ${
                       txState === "confirmed"
                         ? "bg-primary/10 border-primary/20 text-primary"
@@ -703,11 +798,11 @@ export default function HomePage() {
                     }`}
                   >
                     {txState === "confirmed" ? (
-                      <CheckCircle2 className="w-5 h-5 shrink-0 text-primary" />
+                      <CheckCircle2 className="w-5 h-5 shrink-0 text-primary" aria-hidden="true" />
                     ) : txState === "failed" || txState === "wallet-required" ? (
-                      <AlertTriangle className="w-5 h-5 shrink-0 text-destructive" />
+                      <AlertTriangle className="w-5 h-5 shrink-0 text-destructive" aria-hidden="true" />
                     ) : (
-                      <RefreshCw className="w-5 h-5 shrink-0 text-primary animate-spin" />
+                      <RefreshCw className="w-5 h-5 shrink-0 text-primary animate-spin" aria-hidden="true" />
                     )}
                     <div className="space-y-1">
                       <div className="font-semibold capitalize">Status: {txState}</div>
@@ -718,10 +813,11 @@ export default function HomePage() {
                             href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
                             target="_blank"
                             rel="noreferrer"
+                            aria-label={`View transaction ${txHash.slice(0, 10)}...${txHash.slice(-6)} on Stellar Expert (opens in new tab)`}
                             className="font-mono text-xs text-primary hover:underline inline-flex items-center gap-1"
                           >
                             View Explorer Transaction: {txHash.slice(0, 10)}...{txHash.slice(-6)}
-                            <ExternalLink className="w-3 h-3" />
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
                           </a>
                         </div>
                       )}
@@ -732,11 +828,11 @@ export default function HomePage() {
             </Card>
           ) : (
             /* Manage Escrow Form */
-            <Card className="lg:col-span-2">
+            <Card id="escrow-panel-manage" className="lg:col-span-2">
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-lg bg-primary/10 text-primary border border-primary/20">
-                    <History className="w-5 h-5" />
+                    <History className="w-5 h-5" aria-hidden="true" />
                   </div>
                   <div>
                     <CardTitle>Manage Onchain Escrows</CardTitle>
@@ -749,10 +845,11 @@ export default function HomePage() {
               <CardContent>
                 <form onSubmit={handleManageEscrow} className="space-y-5">
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    <label htmlFor="manage-escrow-id" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                       Escrow Counter ID
                     </label>
                     <Input
+                      id="manage-escrow-id"
                       type="number"
                       placeholder="1"
                       value={manageEscrowId}
@@ -762,14 +859,16 @@ export default function HomePage() {
                   </div>
 
                   <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                    <span id="manage-action-label" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider block">
                       Target Action
-                    </label>
-                    <div className="grid grid-cols-3 gap-2">
+                    </span>
+                    <div role="group" aria-labelledby="manage-action-label" className="grid grid-cols-3 gap-2">
                       <button
                         type="button"
+                        aria-pressed={manageAction === "release"}
                         onClick={() => setManageAction("release")}
-                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["release", "refund", "dispute"] as const, manageAction, setManageAction)}
+                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           manageAction === "release"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -779,8 +878,10 @@ export default function HomePage() {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={manageAction === "refund"}
                         onClick={() => setManageAction("refund")}
-                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["release", "refund", "dispute"] as const, manageAction, setManageAction)}
+                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           manageAction === "refund"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -790,8 +891,10 @@ export default function HomePage() {
                       </button>
                       <button
                         type="button"
+                        aria-pressed={manageAction === "dispute"}
                         onClick={() => setManageAction("dispute")}
-                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition ${
+                        onKeyDown={(e) => handleHorizontalButtonKeyDown(e, ["release", "refund", "dispute"] as const, manageAction, setManageAction)}
+                        className={`py-3 px-3 rounded-xl border text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
                           manageAction === "dispute"
                             ? "bg-primary/15 border-primary text-primary font-bold"
                             : "bg-input/40 border-border text-muted-foreground hover:text-foreground"
@@ -804,17 +907,19 @@ export default function HomePage() {
 
                   {manageAction === "release" && (
                     <div className="space-y-2">
-                      <label className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+                      <label htmlFor="manage-anchor-address" className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
                         Anchor Disbursement Payout Address
                       </label>
                       <Input
+                        id="manage-anchor-address"
                         type="text"
                         placeholder="G... (Leave empty to use connected wallet)"
                         value={anchorDisbursementAddress}
                         onChange={(e) => setAnchorDisbursementAddress(e.target.value)}
+                        aria-describedby="manage-anchor-hint"
                         className="font-mono text-xs"
                       />
-                      <p className="text-xs text-muted-foreground">
+                      <p id="manage-anchor-hint" className="text-xs text-muted-foreground">
                         Authorizes release of escrowed funds. The contract deducts protocol fee (2.0%) and disburses net tokens to this anchor address, emitting a cryptographic event for the relay daemon.
                       </p>
                     </div>
@@ -831,23 +936,28 @@ export default function HomePage() {
 
                   {manageAction === "dispute" && (
                     <div className="space-y-4 p-4 rounded-xl border border-border bg-input/40 text-xs">
-                      <span className="font-bold text-foreground block uppercase flex items-center gap-1.5">
-                        <Scale className="w-4 h-4 text-primary" />
+                      <label htmlFor="manage-dispute-split" className="font-bold text-foreground block uppercase flex items-center gap-1.5">
+                        <Scale className="w-4 h-4 text-primary" aria-hidden="true" />
                         Dispute Settlement Split (Arbiter Role)
-                      </span>
+                      </label>
                       <div className="space-y-2">
                         <div className="flex justify-between text-xs">
                           <span>Payer Share: {parseInt(payerDisputeBps, 10) / 100}%</span>
                           <span>Beneficiary Share: {(10000 - parseInt(payerDisputeBps, 10)) / 100}%</span>
                         </div>
                         <input
+                          id="manage-dispute-split"
                           type="range"
                           min="0"
                           max="10000"
                           step="500"
                           value={payerDisputeBps}
                           onChange={(e) => setPayerDisputeBps(e.target.value)}
-                          className="w-full accent-primary"
+                          aria-valuemin={0}
+                          aria-valuemax={10000}
+                          aria-valuenow={parseInt(payerDisputeBps, 10)}
+                          aria-valuetext={`${parseInt(payerDisputeBps, 10) / 100}% payer, ${(10000 - parseInt(payerDisputeBps, 10)) / 100}% beneficiary`}
+                          className="w-full accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
                         />
                       </div>
                       <p className="text-muted-foreground">
@@ -874,6 +984,8 @@ export default function HomePage() {
 
                 {statusMessage && (
                   <div
+                    role={txState === "failed" || txState === "wallet-required" ? "alert" : "status"}
+                    aria-live={txState === "failed" || txState === "wallet-required" ? "assertive" : "polite"}
                     className={`mt-5 p-4 rounded-xl border text-sm flex items-start gap-3 ${
                       txState === "confirmed"
                         ? "bg-primary/10 border-primary/20 text-primary"
@@ -883,11 +995,11 @@ export default function HomePage() {
                     }`}
                   >
                     {txState === "confirmed" ? (
-                      <CheckCircle2 className="w-5 h-5 shrink-0 text-primary" />
+                      <CheckCircle2 className="w-5 h-5 shrink-0 text-primary" aria-hidden="true" />
                     ) : txState === "failed" || txState === "wallet-required" ? (
-                      <AlertTriangle className="w-5 h-5 shrink-0 text-destructive" />
+                      <AlertTriangle className="w-5 h-5 shrink-0 text-destructive" aria-hidden="true" />
                     ) : (
-                      <RefreshCw className="w-5 h-5 shrink-0 text-primary animate-spin" />
+                      <RefreshCw className="w-5 h-5 shrink-0 text-primary animate-spin" aria-hidden="true" />
                     )}
                     <div className="space-y-1">
                       <div className="font-semibold capitalize">Status: {txState}</div>
@@ -898,10 +1010,11 @@ export default function HomePage() {
                             href={`https://stellar.expert/explorer/testnet/tx/${txHash}`}
                             target="_blank"
                             rel="noreferrer"
+                            aria-label={`View transaction ${txHash.slice(0, 10)}...${txHash.slice(-6)} on Stellar Expert (opens in new tab)`}
                             className="font-mono text-xs text-primary hover:underline inline-flex items-center gap-1"
                           >
                             View Explorer Transaction: {txHash.slice(0, 10)}...{txHash.slice(-6)}
-                            <ExternalLink className="w-3 h-3" />
+                            <ExternalLink className="w-3 h-3" aria-hidden="true" />
                           </a>
                         </div>
                       )}
@@ -913,12 +1026,12 @@ export default function HomePage() {
           )}
 
           {/* Sidebar / Protocol State */}
-          <div className="space-y-6">
+          <aside aria-label="Protocol guardrails" className="space-y-6">
             <Card>
               <CardHeader>
                 <div className="flex items-center gap-2">
                   <div className="p-2 rounded-lg bg-secondary/20 text-secondary-foreground border border-secondary/30">
-                    <ShieldCheck className="w-5 h-5 text-primary" />
+                    <ShieldCheck className="w-5 h-5 text-primary" aria-hidden="true" />
                   </div>
                   <div>
                     <CardTitle>Gateway Guard</CardTitle>
@@ -932,7 +1045,7 @@ export default function HomePage() {
                     State Lifecycle
                   </span>
                   <span className="text-sm font-semibold text-foreground flex items-center gap-1.5">
-                    <RefreshCw className="w-3.5 h-3.5 text-primary animate-spin" />
+                    <RefreshCw className="w-3.5 h-3.5 text-primary animate-spin" aria-hidden="true" />
                     Funded → Disbursed → Refunded / Disputed
                   </span>
                 </div>
@@ -956,12 +1069,12 @@ export default function HomePage() {
                 </div>
               </CardContent>
             </Card>
-          </div>
+          </aside>
         </div>
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-border/80 py-6 bg-card/40">
+      <footer aria-label="Site footer" className="border-t border-border/80 py-6 bg-card/40">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-muted-foreground">
           <span>SorobanAnchor Gate — Non-Custodial Milestone Escrow & Anchor Bridge</span>
           <div className="flex items-center gap-4">
@@ -969,6 +1082,7 @@ export default function HomePage() {
               href="https://github.com/Sorobo-Gate/soroban-anchor-gate-contract"
               target="_blank"
               rel="noreferrer"
+              aria-label="Contract Repo on GitHub (opens in new tab)"
               className="hover:text-primary transition"
             >
               Contract Repo
@@ -977,6 +1091,7 @@ export default function HomePage() {
               href="https://github.com/Sorobo-Gate/soroban-anchor-gate-app"
               target="_blank"
               rel="noreferrer"
+              aria-label="App Repo on GitHub (opens in new tab)"
               className="hover:text-primary transition"
             >
               App Repo

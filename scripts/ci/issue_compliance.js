@@ -89,7 +89,7 @@ module.exports = async ({ github, context, core }) => {
       '❌ **No linked issue found.**\n' +
       '- **Action required:** Your PR description must reference an approved GitHub issue (e.g. `Closes #42` or `Closes #10, #11`).\n' +
       `- **Where to find issues:** Browse open sprint tasks at https://github.com/${context.repo.owner}/${context.repo.repo}/issues?q=is%3Aissue+is%3Aopen+label%3Adrips-wave\n` +
-      '- **Branch naming:** Recommended branch format is `wave/<issue-number>-<short-description>`.');
+      '- **Branch naming:** Use a task-type branch prefix matching your change (e.g. `feat/<description>`, `fix/<description>`, `bug/<description>`, `test/<description>`, `perf/<description>`, `refactor/<description>`, or `docs/<description>`).');
     return;
   }
 
@@ -202,10 +202,10 @@ module.exports = async ({ github, context, core }) => {
   }
 
   // Step 3: Branch naming check (informational notice)
-  const branchRegex = /^(?:wave\/\d+-[\w-]+|feat\/[\w-]+)$/i;
+  const branchRegex = /^(?:feat|fix|bug|perf|refactor|test|docs|wave)\/[\w.-]+(?:\/[\w.-]+)*$/i;
   let branchNotice = '';
   if (!branchRegex.test(branchName)) {
-    branchNotice = `\n⚠️ **Branch naming notice:** Branch \`${branchName}\` does not follow recommended \`wave/<issue>-<description>\` pattern.`;
+    branchNotice = `\n⚠️ **Branch naming notice:** Branch \`${branchName}\` does not follow the recommended \`<type>/<description>\` pattern (\`feat/\`, \`fix/\`, \`bug/\`, \`test/\`, \`perf/\`, \`refactor/\`, \`docs/\`).`;
   }
 
   // Step 4: Check PR Changed Files against combined architectural scope

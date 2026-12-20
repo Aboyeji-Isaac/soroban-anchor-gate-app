@@ -22,8 +22,12 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { createHash } from "crypto";
+import { createEscrowEventIterator } from "./events";
+import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
+import { escrowInitParamsToScVal } from "./encoding";
+import type { EscrowInitParamsInput } from "./encoding";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -341,6 +345,39 @@ export class EscrowGateClient {
   }
 
   /**
+   * Watches lifecycle events for one escrow as an asynchronous iterator.
+   *
+   * The stream begins at the RPC's latest closed ledger and yields later
+   * events in ledger order. It polls every four seconds by default, retries
+   * transient RPC failures with bounded exponential backoff, and deduplicates
+   * overlapping pages using ledger, transaction, operation, and event IDs.
+   * Call the iterator's `return()` method (or break from `for await`) to stop
+   * polling and clear its timer.
+   *
+   * @param escrowId - Positive escrow identifier stored by the contract as a
+   *   `u64`; escrow IDs begin at `1n`.
+   * @param options - Optional polling, timeout, and RPC transport settings.
+   * @returns An independent asynchronous iterator of decoded escrow events.
+   * @throws {RangeError} If `escrowId` is not a positive `u64` bigint or a
+   *   supplied polling option is invalid.
+   *
+   * @example
+   * ```ts
+   * const events = client.watchEscrow(42n);
+   * for await (const event of events) {
+   *   console.log(event.type, event.metadata.txHash);
+   *   if (event.type === "disbursed") break;
+   * }
+   * ```
+   */
+  public watchEscrow(
+    escrowId: bigint,
+    options: WatchEscrowOptions = {}
+  ): AsyncIterableIterator<EscrowEvent> {
+    return createEscrowEventIterator(escrowId, this.config, options);
+  }
+
+  /**
    * Creates an unsigned transaction builder using this client's configured
    * network passphrase. The caller remains responsible for adding operations,
    * applying a timeout, signing, and submitting through their chosen flow.
@@ -432,6 +469,40 @@ export class EscrowGateClient {
       xdr.ScVal.scvBytes(hashBytes),
       nativeToScVal(params.lockDurationSeconds, { type: "u64" }),
     ];
+  }
+
+  /**
+   * Builds arguments for the contract's `create_escrow_with_params` method.
+   *
+   * @param params - Structured escrow initialization parameters including
+   *   optional referral attribution, committed rate, HTLC hashlock, and
+   *   secondary beneficiary.
+   * @returns Single-element ScVal argument array containing the encoded
+   *   `EscrowInitParams` struct.
+   * @throws {Error} If any required or optional parameter fails validation.
+   */
+  public buildCreateEscrowWithParamsTx(
+    params: EscrowInitParamsInput
+  ): xdr.ScVal[] {
+    return [escrowInitParamsToScVal(params)];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `create_escrow_with_params`.
+   *
+   * @param params - Structured escrow initialization parameters including
+   *   optional referral attribution, committed rate, HTLC hashlock, and
+   *   secondary beneficiary.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any required or optional parameter fails validation.
+   */
+  public createEscrowWithParams(
+    params: EscrowInitParamsInput
+  ): xdr.Operation {
+    return this.buildOperation(
+      "create_escrow_with_params",
+      this.buildCreateEscrowWithParamsTx(params)
+    );
   }
 
   /**
@@ -569,6 +640,7 @@ export class EscrowGateClient {
     method:
       | "init"
       | "create_escrow"
+      | "create_escrow_with_params"
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"
@@ -640,6 +712,15 @@ export class EscrowGateClient {
 }
 
 export * from "./crypto";
+export { EscrowEventStreamError } from "./events";
+export type {
+  EscrowEvent,
+  EscrowEventBase,
+  EscrowEventMetadata,
+  EscrowEventRpcServer,
+  EscrowEventStreamErrorKind,
+  WatchEscrowOptions,
+} from "./events";
 export {
   createClientConfig,
   createNetworkConfig,
@@ -662,3 +743,6 @@ export * from "./simulation";
 export * from "./kyc";
 export * from "./polling";
 export * from "./time";
+export * from "./errors";
+export * from "./batch";
+export * from "./wallets";

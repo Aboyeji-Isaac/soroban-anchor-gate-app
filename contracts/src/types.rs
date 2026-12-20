@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, BytesN};
+use soroban_sdk::{contracttype, Address, BytesN, Vec};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19,6 +19,7 @@ pub struct EscrowRecord {
     pub profile_hash: BytesN<32>,
     pub status: EscrowStatus,
     pub unlock_timestamp: u64,
+    pub last_ledger_sequence: u32,
 }
 
 #[contracttype]
@@ -33,6 +34,8 @@ pub struct EscrowInitParams {
     pub cancellation_penalty_bps: u32,
     pub referrer: Option<Address>,
     pub committed_rate: Option<i128>,
+    pub hashlock: Option<BytesN<32>>,
+    pub secondary_beneficiary: Option<Address>,
 }
 
 #[contracttype]
@@ -42,6 +45,8 @@ pub struct EscrowTerms {
     pub cancellation_penalty_bps: u32,
     pub referrer: Option<Address>,
     pub committed_rate: Option<i128>,
+    pub hashlock: Option<BytesN<32>>,
+    pub secondary_beneficiary: Option<Address>,
 }
 
 #[contracttype]
@@ -102,6 +107,15 @@ pub struct VolumeTracker {
     pub volume: i128,
 }
 
+/// Settlement proposal for mutual split between payer and beneficiary.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementProposal {
+    pub escrow_id: u64,
+    pub proposer: Address,
+    pub payer_bps: u32,
+}
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -134,6 +148,54 @@ pub enum DataKey {
     RateDispute(u64),
     StreamCounter,
     Stream(u64),
+    // Cross-contract reentrancy lock (Issue 67)
+    ReentrancyLock,
+    // Cryptographic hashlock HTLC release (Issue 65)
+    Hashlock(u64),
+    // Secondary beneficiary fallback routing (Issue 64)
+    SecondaryBeneficiary(u64),
+    // Partial dispute settlements with mutual consent (Issue 58)
+    SettlementProposal(u64),
+    DisputeEvidence(u64),
+    // Cryptographic KYC attestation (Issue 48)
+    KycAttestation(Address),
+    TrustedKycOracle(BytesN<32>),
+    // Cross-currency atomic swap bridge (Issue 49)
+    SwapRoute(u64),
+    // Dynamic anchor collateralisation (Issue 66)
+    AnchorStake(Address),
+    AnchorStakeTime(Address),
+    // Merkle-proof beneficiary whitelist (Issue 54)
+    BeneficiaryMerkleRoot,
+    CorridorMerkleRoot(Address),
+    // Lock duration bounds (Issue 258)
     MinLockDuration,
     MaxLockDuration,
+}
+
+/// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KycAttestation {
+    pub profile_hash: BytesN<32>,
+    pub oracle_pubkey: BytesN<32>,
+    pub attested_at: u64,
+}
+
+/// A single hop in a cross-currency swap route.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SwapRoute {
+    pub router: Address,
+    pub token_path: Vec<Address>,
+    pub min_return_amount: i128,
+}
+
+/// Collateral record for an anchor's on-chain stake.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnchorStake {
+    pub token: Address,
+    pub amount: i128,
+    pub staked_at: u64,
 }

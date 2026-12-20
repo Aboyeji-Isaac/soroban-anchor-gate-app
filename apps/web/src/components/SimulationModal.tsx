@@ -4,6 +4,7 @@ import * as React from "react";
 import { SorobanDataBuilder, Transaction, rpc } from "@stellar/stellar-sdk";
 import { AlertTriangle, Cpu, Database, Coins, ShieldCheck, X, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { trapDialogFocus } from "@/lib/a11y";
 
 /**
  * Pre-flight simulation modal.
@@ -43,6 +44,18 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   24: { name: "MigrationFailed", explanation: "The contract storage migration failed." },
   25: { name: "HourlyVolumeLimitExceeded", explanation: "The hourly escrow volume limit has been reached. Try a smaller amount or wait and retry later." },
   26: { name: "InvalidVolumeLimit", explanation: "The configured volume limit is invalid." },
+  27: { name: "ReentrancyDetected", explanation: "The contract blocked a re-entrant call. Retry the action without nesting escrow calls." },
+  28: { name: "InvalidPreimage", explanation: "The supplied preimage does not match this escrow's hashlock, so the release cannot proceed." },
+  29: { name: "HashlockNotSet", explanation: "This escrow has no hashlock configured, so hashlock release is unavailable." },
+  30: { name: "SecondaryBeneficiaryNotFound", explanation: "The escrow's secondary beneficiary could not be found, so fallback routing cannot be applied." },
+  31: { name: "InvalidKycSignature", explanation: "The KYC oracle signature or timestamp failed cryptographic verification." },
+  32: { name: "KycAttestationExpired", explanation: "This KYC attestation has expired and must be re-verified." },
+  33: { name: "KycNotVerified", explanation: "No valid on-chain KYC attestation was found for this account." },
+  34: { name: "SwapFailed", explanation: "The cross-currency swap route is missing or invalid for this escrow." },
+  35: { name: "SlippageExceeded", explanation: "The swap route's minimum return amount is invalid or slippage bounds were exceeded." },
+  36: { name: "InsufficientStake", explanation: "The anchor does not have enough staked collateral to cover this operation." },
+  37: { name: "StakeCooldownNotMet", explanation: "The 14-day collateral cooldown period has not elapsed yet." },
+  38: { name: "NoStakeFound", explanation: "No active collateral stake record exists for this anchor." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */
@@ -299,11 +312,20 @@ const ROW_ICONS = [Cpu, Database, Coins];
 export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel, readyExtra }: SimulationModalProps) {
   const titleId = React.useId();
   const descId = React.useId();
+  const dialogRef = React.useRef<HTMLDivElement>(null);
+  const previousFocusRef = React.useRef<HTMLElement | null>(null);
   const primaryRef = React.useRef<HTMLButtonElement>(null);
   const cancelRef = React.useRef<HTMLButtonElement>(null);
 
   React.useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      previousFocusRef.current?.focus();
+      previousFocusRef.current = null;
+      return;
+    }
+    if (!previousFocusRef.current && document.activeElement instanceof HTMLElement) {
+      previousFocusRef.current = document.activeElement;
+    }
     const target = state.phase === "ready" ? primaryRef.current : cancelRef.current;
     target?.focus();
   }, [open, state.phase]);
@@ -311,7 +333,12 @@ export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel,
   React.useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCancel();
+        return;
+      }
+      trapDialogFocus(dialogRef.current, e);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -323,6 +350,7 @@ export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel,
     <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center" data-testid="simulation-modal">
       <div className="absolute inset-0 bg-background/80 backdrop-blur-sm" aria-hidden="true" onClick={onCancel} />
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -342,9 +370,9 @@ export function SimulationModal({ open, state, actionLabel, onConfirm, onCancel,
             type="button"
             onClick={onCancel}
             aria-label="Close"
-            className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground"
+            className="inline-flex h-12 w-12 shrink-0 items-center justify-center rounded-xl text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
           >
-            <X className="h-5 w-5" />
+            <X className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
 

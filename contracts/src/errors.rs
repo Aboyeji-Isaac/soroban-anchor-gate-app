@@ -32,10 +32,28 @@ pub enum EscrowError {
     // Rate-limiting volume governor (Issue 57)
     HourlyVolumeLimitExceeded = 25,
     InvalidVolumeLimit = 26,
+    // Cross-contract reentrancy lock (Issue 67)
+    ReentrancyDetected = 27,
+    // Cryptographic hashlock HTLC release (Issue 65)
+    InvalidPreimage = 28,
+    HashlockNotSet = 29,
+    // Secondary beneficiary fallback routing (Issue 64)
+    SecondaryBeneficiaryNotFound = 30,
+    // Cryptographic KYC attestation (Issue 48)
+    InvalidKycSignature = 31,
+    KycAttestationExpired = 32,
+    KycNotVerified = 33,
+    // Cross-currency atomic swap bridge (Issue 49)
+    SwapFailed = 34,
+    SlippageExceeded = 35,
+    // Dynamic anchor collateralisation (Issue 66)
+    InsufficientStake = 36,
+    StakeCooldownNotMet = 37,
+    NoStakeFound = 38,
     // Lock duration bounds (Issue 258)
-    LockDurationOutOfBounds = 27,
-    InvalidLockDurationBounds = 28,
+    LockDurationOutOfBounds = 39,
+    InvalidLockDurationBounds = 40,
     // Stream pause controls (Issue 260)
-    StreamAlreadyPaused = 29,
-    StreamNotPaused = 30,
+    StreamAlreadyPaused = 41,
+    StreamNotPaused = 42,
 }
