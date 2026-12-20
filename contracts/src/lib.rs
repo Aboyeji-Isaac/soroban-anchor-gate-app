@@ -3033,6 +3033,65 @@ impl EscrowGate {
         Self::redirect_disbursement(env, escrow_id, caller)
     }
 
+    /// Extends a funded escrow's unlock deadline at the payer's request.
+    pub fn extend_lock_duration(
+        env: Env,
+        escrow_id: u64,
+        caller: Address,
+        extra_seconds: u64,
+    ) -> Result<(), EscrowError> {
+        let key = DataKey::Escrow(escrow_id);
+        let mut record: EscrowRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+
+        if record.status != EscrowStatus::Funded {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if caller != record.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+
+        if extra_seconds == 0 {
+            return Err(EscrowError::ZeroAmount);
+        }
+
+        let now = env.ledger().timestamp();
+        if now >= record.unlock_timestamp {
+            return Err(EscrowError::UnlockTimePassed);
+        }
+
+        let previous_unlock_timestamp = record.unlock_timestamp;
+        record.unlock_timestamp = previous_unlock_timestamp
+            .checked_add(extra_seconds)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        Self::save_escrow_record(&env, escrow_id, &mut record);
+
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "lock_extended"), escrow_id),
+            (
+                previous_unlock_timestamp,
+                record.unlock_timestamp,
+                extra_seconds,
+            ),
+        );
+
+        Ok(())
+    }
+
     pub fn get_escrow(env: Env, escrow_id: u64) -> Result<EscrowRecord, EscrowError> {
         let key = DataKey::Escrow(escrow_id);
         env.storage()
