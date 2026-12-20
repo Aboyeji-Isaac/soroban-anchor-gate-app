@@ -1,4 +1,5 @@
 import assert from "node:assert";
+import { createHash } from "node:crypto";
 import { test, describe } from "node:test";
 import {
   EscrowGateClient,
@@ -6,6 +7,7 @@ import {
   EscrowError,
   calculateStreamTotalAmount,
   calculateStreamWithdrawable,
+  computeHashlockDigest,
   computeProfileHash,
   decodeEscrowStream,
   disputeRecordToScVal,
@@ -13,10 +15,12 @@ import {
   escrowStreamToScVal,
   escrowToScVal,
   feeConfigToScVal,
+  formatHashlockHex,
   formatTokenAmount,
   fromStroops,
   getAnchorExchangeQuote,
   isValidAddress,
+  parseHashlockBytes,
   parseTokenAmount,
   scValToDisputeRecord,
   scValToEscrow,
@@ -24,6 +28,7 @@ import {
   toStroops,
   validateClientConfig,
   validateProfileHashHex,
+  verifyPreimageMatchesHashlock,
 } from "./index";
 import {
   Keypair,
@@ -1629,6 +1634,240 @@ describe("Recurring payment stream SDK wrappers & EscrowStream codec", () => {
     assert.throws(
       () => client.getStream(-1n),
       /streamId must be a non-negative u64 bigint/
+    );
+  });
+});
+
+describe("HTLC hashlock setup & preimage release helpers", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const U64_MAX = (1n << 64n) - 1n;
+
+  test("computeHashlockDigest produces 32-byte SHA-256 Buffers and formats canonical lowercase hex", () => {
+    const secretText = "soroban-htlc-secret-preimage";
+    const expectedHex = createHash("sha256")
+      .update(secretText, "utf8")
+      .digest("hex");
+
+    const fromString = computeHashlockDigest(secretText);
+    const fromBytes = computeHashlockDigest(new TextEncoder().encode(secretText));
+
+    assert.ok(Buffer.isBuffer(fromString));
+    assert.ok(Buffer.isBuffer(fromBytes));
+    assert.strictEqual(fromString.length, 32);
+    assert.strictEqual(fromBytes.length, 32);
+    assert.strictEqual(formatHashlockHex(fromString), expectedHex);
+    assert.strictEqual(formatHashlockHex(fromBytes), expectedHex);
+    assert.match(formatHashlockHex(fromString), /^[0-9a-f]{64}$/);
+
+    // Accepts uppercase hex and normalizes cleanly
+    const parsedFromUpper = parseHashlockBytes(expectedHex.toUpperCase());
+    assert.strictEqual(formatHashlockHex(parsedFromUpper), expectedHex);
+    assert.strictEqual(
+      verifyPreimageMatchesHashlock(secretText, expectedHex.toUpperCase()),
+      true
+    );
+    assert.strictEqual(
+      verifyPreimageMatchesHashlock(secretText, fromString),
+      true
+    );
+    assert.strictEqual(
+      verifyPreimageMatchesHashlock("wrong-preimage", expectedHex),
+      false
+    );
+  });
+
+  test("digest and hashlock helpers reject empty preimages and non-32-byte digests", () => {
+    assert.throws(() => computeHashlockDigest(""), /cannot be empty/);
+    assert.throws(
+      () => computeHashlockDigest(new Uint8Array(0)),
+      /cannot be empty/
+    );
+    assert.throws(
+      () => computeHashlockDigest(123 as unknown as string),
+      /must be a Uint8Array or string/
+    );
+
+    for (const badBytes of [new Uint8Array(0), new Uint8Array(31), new Uint8Array(33)]) {
+      assert.throws(() => formatHashlockHex(badBytes), /must be exactly 32 bytes/);
+      assert.throws(() => parseHashlockBytes(badBytes), /must be exactly 32 bytes/);
+    }
+
+    const validHex = "ab".repeat(32);
+    for (const badHex of [
+      "",
+      validHex.slice(0, 62),
+      `${validHex}00`,
+      `0x${validHex}`,
+      `${"z".repeat(64)}`,
+    ]) {
+      assert.throws(() => parseHashlockBytes(badHex), /64 hex characters/);
+    }
+  });
+
+  test("setHashlock encodes u64 escrow_id, Address caller, and 32-byte hashlock for hex or Buffer", () => {
+    const client = new EscrowGateClient(validConfig);
+    const digest = computeHashlockDigest("anchor-settlement-preimage");
+    const digestHex = formatHashlockHex(digest);
+
+    for (const hashlock of [digest, digestHex.toUpperCase()]) {
+      const op = client.setHashlock({
+        escrowId: 12n,
+        caller: payer,
+        hashlock,
+      });
+
+      const roundTripped = xdr.Operation.fromXDR(op.toXDR());
+      assert.strictEqual(roundTripped.body.type, "invokeHostFunction");
+      const hostFn = roundTripped.body.invokeHostFunctionOp.hostFunction;
+      assert.strictEqual(hostFn.type, "hostFunctionTypeInvokeContract");
+      assert.strictEqual(
+        hostFn.invokeContract.functionName.toString(),
+        "set_hashlock"
+      );
+
+      const args = hostFn.invokeContract.args;
+      assert.strictEqual(args.length, 3);
+      assert.strictEqual(args[0].type, "scvU64");
+      assert.strictEqual(args[1].type, "scvAddress");
+      assert.strictEqual(args[2].type, "scvBytes");
+      assert.strictEqual(scValToNative(args[0]), 12n);
+      assert.strictEqual(scValToNative(args[1]), payer);
+      assert.strictEqual(
+        Buffer.from(scValToNative(args[2]) as Uint8Array).toString("hex"),
+        digestHex
+      );
+    }
+
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: -1n,
+          caller: payer,
+          hashlock: digestHex,
+        }),
+      /escrowId must be a non-negative u64 bigint/
+    );
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: 12n,
+          caller: "INVALID",
+          hashlock: digestHex,
+        }),
+      /Invalid caller address/
+    );
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: 12n,
+          caller: payer,
+          hashlock: "deadbeef",
+        }),
+      /64 hex characters/
+    );
+    assert.throws(
+      () =>
+        client.setHashlock({
+          escrowId: 12n,
+          caller: payer,
+          hashlock: new Uint8Array(16),
+        }),
+      /must be exactly 32 bytes/
+    );
+  });
+
+  test("releaseWithPreimage encodes u64 escrow_id and preimage bytes and verifies expectedHashlock", () => {
+    const client = new EscrowGateClient(validConfig);
+    const preimageBytes = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+    const expectedDigest = computeHashlockDigest(preimageBytes);
+    const expectedHex = formatHashlockHex(expectedDigest);
+
+    // Works with Uint8Array preimage and matching hex hashlock
+    const opBytes = client.releaseWithPreimage({
+      escrowId: 55n,
+      preimage: preimageBytes,
+      expectedHashlock: expectedHex,
+    });
+    const roundTrippedBytes = xdr.Operation.fromXDR(opBytes.toXDR());
+    assert.strictEqual(roundTrippedBytes.body.type, "invokeHostFunction");
+    const hostFnBytes = roundTrippedBytes.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(hostFnBytes.type, "hostFunctionTypeInvokeContract");
+    assert.strictEqual(
+      hostFnBytes.invokeContract.functionName.toString(),
+      "release_with_preimage"
+    );
+    assert.strictEqual(hostFnBytes.invokeContract.args.length, 2);
+    assert.strictEqual(hostFnBytes.invokeContract.args[0].type, "scvU64");
+    assert.strictEqual(hostFnBytes.invokeContract.args[1].type, "scvBytes");
+    assert.strictEqual(scValToNative(hostFnBytes.invokeContract.args[0]), 55n);
+    assert.deepStrictEqual(
+      Array.from(scValToNative(hostFnBytes.invokeContract.args[1]) as Uint8Array),
+      Array.from(preimageBytes)
+    );
+
+    // Works with string preimage and matching Buffer hashlock
+    const secretStr = "my-htlc-secret";
+    const opStr = client.releaseWithPreimage({
+      escrowId: 56n,
+      preimage: secretStr,
+      expectedHashlock: computeHashlockDigest(secretStr),
+    });
+    const roundTrippedStr = xdr.Operation.fromXDR(opStr.toXDR());
+    assert.strictEqual(roundTrippedStr.body.type, "invokeHostFunction");
+    const hostFnStr = roundTrippedStr.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(hostFnStr.type, "hostFunctionTypeInvokeContract");
+    assert.strictEqual(
+      Buffer.from(scValToNative(hostFnStr.invokeContract.args[1]) as Uint8Array).toString("utf8"),
+      secretStr
+    );
+
+    // Rejects mismatched preimage vs expectedHashlock client-side
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: 55n,
+          preimage: "wrong-secret",
+          expectedHashlock: expectedHex,
+        }),
+      /does not match expectedHashlock/
+    );
+    // Rejects malformed expectedHashlock
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: 55n,
+          preimage: preimageBytes,
+          expectedHashlock: "abcd",
+        }),
+      /64 hex characters/
+    );
+    // Rejects empty preimage and invalid escrowId
+    assert.throws(
+      () => client.releaseWithPreimage({ escrowId: 55n, preimage: "" }),
+      /cannot be empty/
+    );
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: 55n,
+          preimage: new Uint8Array(0),
+        }),
+      /cannot be empty/
+    );
+    assert.throws(
+      () =>
+        client.releaseWithPreimage({
+          escrowId: U64_MAX + 1n,
+          preimage: preimageBytes,
+        }),
+      /escrowId must be a non-negative u64 bigint/
     );
   });
 });

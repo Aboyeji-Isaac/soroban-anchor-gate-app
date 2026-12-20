@@ -22,6 +22,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { createHash } from "crypto";
+import { parseHashlockBytes, verifyPreimageMatchesHashlock } from "./crypto";
 import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
@@ -192,6 +193,36 @@ export interface TerminateStreamParams {
   streamId: bigint;
   /** Stellar account of the stream's payer. */
   payer: string;
+}
+
+/**
+ * Arguments for configuring an HTLC SHA-256 hashlock on a funded escrow
+ * through `set_hashlock`.
+ */
+export interface SetHashlockParams {
+  /** Identifier of the funded escrow to lock (`u64`). */
+  escrowId: bigint;
+  /** Stellar account authorized to configure the hashlock (payer or admin). */
+  caller: string;
+  /** 32-byte SHA-256 hashlock digest as 64 hex characters or 32-byte `Uint8Array`. */
+  hashlock: string | Uint8Array;
+}
+
+/**
+ * Arguments for releasing a hashlocked escrow with its secret preimage through
+ * `release_with_preimage`.
+ */
+export interface ReleaseWithPreimageParams {
+  /** Identifier of the hashlocked escrow to release (`u64`). */
+  escrowId: bigint;
+  /** Secret preimage (`Uint8Array` or UTF-8 `string`) whose SHA-256 matches the hashlock. */
+  preimage: Uint8Array | string;
+  /**
+   * Optional expected 32-byte hashlock (64-char hex or 32-byte `Uint8Array`).
+   * When supplied, the SDK verifies `SHA-256(preimage) === expectedHashlock`
+   * client-side before building the transaction.
+   */
+  expectedHashlock?: string | Uint8Array;
 }
 
 /**
@@ -868,6 +899,109 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `set_hashlock` method.
+   *
+   * Validates `escrowId` (`u64`), `caller` (`Address`), and `hashlock`
+   * (exact 32-byte digest or 64-character hex) client-side before building.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte SHA-256
+   *   hashlock digest.
+   * @returns ScVal arguments in contract call order (`[escrow_id, caller, hashlock]`).
+   * @throws {Error} If `escrowId`, `caller`, or `hashlock` is invalid.
+   */
+  public buildSetHashlockTx(params: SetHashlockParams): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+    assertFormattedAddress(params.caller, "caller");
+    const hashlockBytes = parseHashlockBytes(params.hashlock);
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      new Address(params.caller).toScVal(),
+      xdr.ScVal.scvBytes(hashlockBytes),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `set_hashlock`.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte SHA-256
+   *   hashlock digest.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public setHashlock(params: SetHashlockParams): xdr.Operation {
+    return this.buildOperation("set_hashlock", this.buildSetHashlockTx(params));
+  }
+
+  /**
+   * Builds arguments for the contract's `release_with_preimage` method.
+   *
+   * Validates `escrowId` (`u64`) and non-empty `preimage`, and when
+   * `expectedHashlock` is provided, verifies client-side that
+   * `SHA-256(preimage) === expectedHashlock` before building.
+   *
+   * @param params - Escrow identifier, secret preimage, and optional expected
+   *   hashlock for client-side digest verification.
+   * @returns ScVal arguments in contract call order (`[escrow_id, preimage]`).
+   * @throws {Error} If `escrowId` is invalid, `preimage` is empty/invalid, or
+   *   `expectedHashlock` is malformed or does not match `SHA-256(preimage)`.
+   */
+  public buildReleaseWithPreimageTx(
+    params: ReleaseWithPreimageParams
+  ): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+
+    let preimageBytes: Buffer;
+    if (typeof params.preimage === "string") {
+      if (params.preimage.length === 0) {
+        throw new Error("HTLC preimage cannot be empty");
+      }
+      preimageBytes = Buffer.from(params.preimage, "utf8");
+    } else if (params.preimage instanceof Uint8Array) {
+      if (params.preimage.length === 0) {
+        throw new Error("HTLC preimage cannot be empty");
+      }
+      preimageBytes = Buffer.from(
+        params.preimage.buffer,
+        params.preimage.byteOffset,
+        params.preimage.byteLength
+      );
+    } else {
+      throw new Error("HTLC preimage must be a Uint8Array or string");
+    }
+
+    if (params.expectedHashlock !== undefined) {
+      if (
+        !verifyPreimageMatchesHashlock(params.preimage, params.expectedHashlock)
+      ) {
+        throw new Error(
+          "Preimage SHA-256 digest does not match expectedHashlock"
+        );
+      }
+    }
+
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      xdr.ScVal.scvBytes(preimageBytes),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `release_with_preimage`.
+   *
+   * @param params - Escrow identifier, secret preimage, and optional expected
+   *   hashlock for client-side verification.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation or preimage
+   *   verification.
+   */
+  public releaseWithPreimage(params: ReleaseWithPreimageParams): xdr.Operation {
+    return this.buildOperation(
+      "release_with_preimage",
+      this.buildReleaseWithPreimageTx(params)
+    );
+  }
+
+  /**
    * Builds arguments for the contract's `set_token_whitelist` method.
    *
    * @param params - Caller, token address, and new whitelist status.
@@ -939,6 +1073,8 @@ export class EscrowGateClient {
       | "stream_withdraw"
       | "terminate_stream"
       | "get_stream"
+      | "set_hashlock"
+      | "release_with_preimage"
       | "set_token_whitelist"
       | "is_token_whitelisted"
       | "get_escrow"
