@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use crate::types::{ContractSummary, DisbursementCommitment, EscrowEntry, EscrowInitParams};
+use crate::types::{DisbursementCommitment, EscrowEntry, EscrowInitParams};
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events as _, Ledger as _},
