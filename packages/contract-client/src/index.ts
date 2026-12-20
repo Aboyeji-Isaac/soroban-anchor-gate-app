@@ -26,8 +26,12 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
-import { escrowInitParamsToScVal } from "./encoding";
-import type { EscrowInitParamsInput } from "./encoding";
+import {
+  calculateStreamTotalAmount,
+  decodeEscrowStream,
+  escrowInitParamsToScVal,
+} from "./encoding";
+import type { EscrowInitParamsInput, EscrowStream } from "./encoding";
 
 /**
  * Connection and network settings required by {@link EscrowGateClient}.
@@ -161,6 +165,33 @@ export interface AcceptSettlementByParams {
   escrowId: bigint;
   /** Counterparty Stellar account accepting the settlement proposal. */
   caller: string;
+}
+
+/**
+ * Arguments for creating a recurring payment stream through `create_stream`.
+ */
+export interface CreateStreamParams {
+  /** Stellar account funding and owning the payment stream. */
+  payer: string;
+  /** Stellar account authorized to withdraw streamed funds. */
+  beneficiary: string;
+  /** Token contract address used for the stream. */
+  token: string;
+  /** Streaming rate in the token's smallest unit per second (`i128`, positive). */
+  ratePerSecond: bigint;
+  /** Stream duration in seconds (`u64`, positive). */
+  durationSeconds: bigint;
+}
+
+/**
+ * Arguments for terminating an active recurring payment stream through
+ * `terminate_stream`.
+ */
+export interface TerminateStreamParams {
+  /** Identifier of the payment stream to terminate (`u64`). */
+  streamId: bigint;
+  /** Stellar account of the stream's payer. */
+  payer: string;
 }
 
 /**
@@ -703,6 +734,140 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `create_stream` method.
+   *
+   * Validates addresses, positive `ratePerSecond` (`i128`) and
+   * `durationSeconds` (`u64`), and checks `ratePerSecond * durationSeconds`
+   * against `i128` overflow client-side before building the transaction.
+   *
+   * @param params - Stream payer, beneficiary, token, per-second rate, and
+   *   duration in seconds.
+   * @returns ScVal arguments in contract call order
+   *   (`[payer, beneficiary, token, rate_per_second, duration]`).
+   * @throws {Error} If any address is invalid, rate/duration is non-positive,
+   *   or the total funded stream amount overflows `i128`.
+   */
+  public buildCreateStreamTx(params: CreateStreamParams): xdr.ScVal[] {
+    assertFormattedAddress(params.payer, "payer");
+    assertFormattedAddress(params.beneficiary, "beneficiary");
+    assertFormattedAddress(params.token, "token");
+    calculateStreamTotalAmount(params.ratePerSecond, params.durationSeconds);
+
+    return [
+      new Address(params.payer).toScVal(),
+      new Address(params.beneficiary).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.ratePerSecond, { type: "i128" }),
+      nativeToScVal(params.durationSeconds, { type: "u64" }),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `create_stream`.
+   *
+   * @param params - Stream payer, beneficiary, token, per-second rate, and
+   *   duration in seconds.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public createStream(params: CreateStreamParams): xdr.Operation {
+    return this.buildOperation(
+      "create_stream",
+      this.buildCreateStreamTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `stream_withdraw` method.
+   *
+   * @param streamId - Identifier of the payment stream to withdraw from (`u64`).
+   * @returns ScVal arguments containing the stream ID (`[stream_id]`).
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public buildStreamWithdrawTx(streamId: bigint): xdr.ScVal[] {
+    assertValidU64(streamId, "streamId");
+    return [nativeToScVal(streamId, { type: "u64" })];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `stream_withdraw`.
+   *
+   * @param streamId - Identifier of the payment stream to withdraw from (`u64`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public streamWithdraw(streamId: bigint): xdr.Operation {
+    return this.buildOperation(
+      "stream_withdraw",
+      this.buildStreamWithdrawTx(streamId)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `terminate_stream` method.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns ScVal arguments in contract call order (`[stream_id, payer]`).
+   * @throws {Error} If `streamId` is not a valid `u64` or `payer` is invalid.
+   */
+  public buildTerminateStreamTx(params: TerminateStreamParams): xdr.ScVal[] {
+    assertValidU64(params.streamId, "streamId");
+    assertFormattedAddress(params.payer, "payer");
+    return [
+      nativeToScVal(params.streamId, { type: "u64" }),
+      new Address(params.payer).toScVal(),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `terminate_stream`.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` or `payer` is invalid.
+   */
+  public terminateStream(params: TerminateStreamParams): xdr.Operation {
+    return this.buildOperation(
+      "terminate_stream",
+      this.buildTerminateStreamTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_stream` query.
+   *
+   * @param streamId - Identifier of the payment stream to read (`u64`).
+   * @returns ScVal arguments containing the stream ID (`[stream_id]`).
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public buildGetStreamTx(streamId: bigint): xdr.ScVal[] {
+    assertValidU64(streamId, "streamId");
+    return [nativeToScVal(streamId, { type: "u64" })];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `get_stream`.
+   *
+   * @param streamId - Identifier of the payment stream to read (`u64`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public getStream(streamId: bigint): xdr.Operation {
+    return this.buildOperation("get_stream", this.buildGetStreamTx(streamId));
+  }
+
+  /**
+   * Parses a raw `EscrowStream` ScVal into a validated {@link EscrowStream}.
+   *
+   * @param rawVal - Struct ScVal returned by a stream query or ledger entry.
+   * @returns Decoded {@link EscrowStream} record.
+   * @throws {Error} If `rawVal` is not a valid `EscrowStream` struct.
+   */
+  public parseEscrowStream(rawVal: xdr.ScVal): EscrowStream {
+    return decodeEscrowStream(rawVal);
+  }
+
+  /**
    * Builds arguments for the contract's `set_token_whitelist` method.
    *
    * @param params - Caller, token address, and new whitelist status.
@@ -770,6 +935,10 @@ export class EscrowGateClient {
       | "resolve_dispute"
       | "propose_settlement_by"
       | "accept_settlement_by"
+      | "create_stream"
+      | "stream_withdraw"
+      | "terminate_stream"
+      | "get_stream"
       | "set_token_whitelist"
       | "is_token_whitelisted"
       | "get_escrow"

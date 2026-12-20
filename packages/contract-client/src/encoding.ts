@@ -177,6 +177,31 @@ export interface EscrowInitParamsInput {
 }
 
 /**
+ * Recurring payment stream record exchanged with the contract's stream
+ * entrypoints.
+ *
+ * Mirrors the contract's `EscrowStream` struct field-for-field. Rates and
+ * timestamps are `bigint` so 128-bit token amounts and 64-bit ledger
+ * timestamps never lose precision.
+ */
+export interface EscrowStream {
+  /** Stellar account that funded the payment stream. */
+  payer: string;
+  /** Stellar account authorized to withdraw streamed funds. */
+  beneficiary: string;
+  /** Token contract address streamed to the beneficiary. */
+  token: string;
+  /** Token units streamed per second, encoded as positive `i128`. */
+  ratePerSecond: bigint;
+  /** Unix timestamp, in seconds, of the last withdrawal (`u64`). */
+  lastWithdrawn: bigint;
+  /** Unix timestamp, in seconds, when the stream ends (`u64`). */
+  endTime: bigint;
+  /** Whether the stream was terminated early by the payer (`bool`). */
+  terminated: boolean;
+}
+
+/**
  * Validates that a value is a plain record suitable for field access.
  *
  * @param value - Value supplied by the caller.
@@ -1022,4 +1047,166 @@ export function escrowInitParamsToScVal(
       ),
     ],
   ]);
+}
+
+/**
+ * Encodes an {@link EscrowStream} as the contract's `EscrowStream` struct (`scvMap`).
+ *
+ * @param stream - Stream record to validate and encode.
+ * @returns The canonical `scvMap` with lexicographically sorted symbol keys.
+ * @throws {Error} If any field is malformed, non-positive, or out of range.
+ */
+export function escrowStreamToScVal(stream: EscrowStream): xdr.ScVal {
+  const label = "EscrowStream";
+  assertRecord(stream, label);
+  assertKnownFields(
+    stream,
+    [
+      "payer",
+      "beneficiary",
+      "token",
+      "ratePerSecond",
+      "lastWithdrawn",
+      "endTime",
+      "terminated",
+    ],
+    label
+  );
+
+  const rateScVal = toWideIntScVal(
+    stream.ratePerSecond,
+    "i128",
+    "ratePerSecond"
+  );
+  if (stream.ratePerSecond <= 0n) {
+    throw new Error("ratePerSecond must be greater than zero");
+  }
+
+  return structToScVal([
+    ["payer", toAddressScVal(stream.payer, "payer")],
+    ["beneficiary", toAddressScVal(stream.beneficiary, "beneficiary")],
+    ["token", toAddressScVal(stream.token, "token")],
+    ["rate_per_second", rateScVal],
+    [
+      "last_withdrawn",
+      toWideIntScVal(stream.lastWithdrawn, "u64", "lastWithdrawn"),
+    ],
+    ["end_time", toWideIntScVal(stream.endTime, "u64", "endTime")],
+    ["terminated", toBoolScVal(stream.terminated, "terminated")],
+  ]);
+}
+
+/**
+ * Decodes the contract's `EscrowStream` struct (`scvMap`) into an
+ * {@link EscrowStream}.
+ *
+ * Unknown fields are ignored for forward compatibility, while every declared
+ * field is strictly type-checked against its Soroban XDR width.
+ *
+ * @param scVal - Struct returned by `get_stream` or contract storage.
+ * @returns The validated recurring payment stream record.
+ * @throws {Error} If the value is not a struct or any field is missing or
+ *   malformed.
+ */
+export function decodeEscrowStream(scVal: xdr.ScVal): EscrowStream {
+  const label = "EscrowStream";
+  const fields = structFields(scVal, label);
+
+  const ratePerSecond = wideIntFromScVal(
+    requireField(fields, "rate_per_second", label),
+    "i128",
+    "rate_per_second"
+  );
+  if (ratePerSecond <= 0n) {
+    throw new Error("rate_per_second must be greater than zero");
+  }
+
+  return {
+    payer: addressFromScVal(requireField(fields, "payer", label), "payer"),
+    beneficiary: addressFromScVal(
+      requireField(fields, "beneficiary", label),
+      "beneficiary"
+    ),
+    token: addressFromScVal(requireField(fields, "token", label), "token"),
+    ratePerSecond,
+    lastWithdrawn: wideIntFromScVal(
+      requireField(fields, "last_withdrawn", label),
+      "u64",
+      "last_withdrawn"
+    ),
+    endTime: wideIntFromScVal(
+      requireField(fields, "end_time", label),
+      "u64",
+      "end_time"
+    ),
+    terminated: boolFromScVal(
+      requireField(fields, "terminated", label),
+      "terminated"
+    ),
+  };
+}
+
+/**
+ * Computes the total token amount locked for a recurring payment stream using
+ * exact `bigint` arithmetic, matching the contract's
+ * `rate_per_second.checked_mul(i128::from(duration))`.
+ *
+ * @param ratePerSecond - Positive token units per second (`i128`).
+ * @param durationSeconds - Positive stream duration in seconds (`u64`).
+ * @returns Total stream funding amount (`ratePerSecond * durationSeconds`).
+ * @throws {Error} If either input is non-positive, out of Soroban integer
+ *   bounds, or their product overflows `i128`.
+ */
+export function calculateStreamTotalAmount(
+  ratePerSecond: bigint,
+  durationSeconds: bigint
+): bigint {
+  toWideIntScVal(ratePerSecond, "i128", "ratePerSecond");
+  if (ratePerSecond <= 0n) {
+    throw new Error("ratePerSecond must be greater than zero");
+  }
+  toWideIntScVal(durationSeconds, "u64", "durationSeconds");
+  if (durationSeconds <= 0n) {
+    throw new Error("durationSeconds must be greater than zero");
+  }
+  const total = ratePerSecond * durationSeconds;
+  if (total > I128_MAX) {
+    throw new Error("Stream total amount exceeds i128 maximum (overflow)");
+  }
+  return total;
+}
+
+/**
+ * Computes the withdrawable token amount accrued on a stream at `nowTimestamp`
+ * using exact `bigint` arithmetic, matching the contract's `stream_withdraw`
+ * calculation (`min(now, end_time) - last_withdrawn`).
+ *
+ * @param stream - Decoded {@link EscrowStream} record.
+ * @param nowTimestamp - Current Unix ledger timestamp in seconds (`u64`).
+ * @returns Accrued withdrawable token units (`0n` if nothing has accrued yet).
+ * @throws {Error} If `nowTimestamp` is out of `u64` bounds, `ratePerSecond` is
+ *   not a positive `i128`, or the accrued product overflows `i128`.
+ */
+export function calculateStreamWithdrawable(
+  stream: EscrowStream,
+  nowTimestamp: bigint
+): bigint {
+  toWideIntScVal(nowTimestamp, "u64", "nowTimestamp");
+  toWideIntScVal(stream.ratePerSecond, "i128", "ratePerSecond");
+  if (stream.ratePerSecond <= 0n) {
+    throw new Error("ratePerSecond must be greater than zero");
+  }
+  const withdrawUntil =
+    nowTimestamp < stream.endTime ? nowTimestamp : stream.endTime;
+  if (withdrawUntil <= stream.lastWithdrawn) {
+    return 0n;
+  }
+  const elapsed = withdrawUntil - stream.lastWithdrawn;
+  const amount = stream.ratePerSecond * elapsed;
+  if (amount > I128_MAX) {
+    throw new Error(
+      "Stream withdrawable amount exceeds i128 maximum (overflow)"
+    );
+  }
+  return amount;
 }
