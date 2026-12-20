@@ -93,6 +93,56 @@ pub trait RateOracle {
 pub struct EscrowGate;
 
 impl EscrowGate {
+    /// Appends an escrow ID to a bounded payer or beneficiary index page.
+    fn append_escrow_index(
+        env: &Env,
+        address: &Address,
+        escrow_id: u64,
+        is_payer: bool,
+    ) -> Result<(), EscrowError> {
+        let count_key = if is_payer {
+            DataKey::EscrowPayerIndexCount(address.clone())
+        } else {
+            DataKey::EscrowBeneficiaryIndexCount(address.clone())
+        };
+
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let next_count = count
+            .checked_add(1)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+
+        let page_number = count / u64::from(MAX_PAGE_SIZE);
+        let page_key = if is_payer {
+            DataKey::EscrowPayerIndex(address.clone(), page_number)
+        } else {
+            DataKey::EscrowBeneficiaryIndex(address.clone(), page_number)
+        };
+
+        let mut ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&page_key)
+            .unwrap_or(Vec::new(env));
+
+        ids.push_back(escrow_id);
+
+        env.storage().persistent().set(&page_key, &ids);
+        env.storage().persistent().set(&count_key, &next_count);
+
+        env.storage().persistent().extend_ttl(
+            &page_key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.storage().persistent().extend_ttl(
+            &count_key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+
+        Ok(())
+    }
+
     fn check_is_admin(env: &Env, account: &Address) -> bool {
         if let Some(primary_admin) = env
             .storage()
@@ -362,6 +412,10 @@ impl EscrowGate {
 
         let key = DataKey::Escrow(counter);
         Self::save_escrow_record(&env, counter, &mut record);
+
+        Self::append_escrow_index(&env, &payer, counter, true)?;
+        Self::append_escrow_index(&env, &beneficiary, counter, false)?;
+
         let terms_key = DataKey::EscrowTerms(counter);
         env.storage().persistent().set(
             &terms_key,
@@ -946,6 +1000,9 @@ impl EscrowGate {
         let old_beneficiary = record.beneficiary.clone();
         record.beneficiary = new_beneficiary.clone();
         Self::save_escrow_record(&env, escrow_id, &mut record);
+
+        Self::append_escrow_index(&env, &new_beneficiary, escrow_id, false)?;
+
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2991,6 +3048,86 @@ impl EscrowGate {
         Ok(record.last_ledger_sequence)
     }
 
+    /// Reads escrow IDs from a bounded payer or beneficiary index.
+    /// `start` is a zero-based offset into that address's index.
+    fn get_escrows_by_address(
+        env: &Env,
+        address: &Address,
+        start: u64,
+        limit: u32,
+        is_payer: bool,
+    ) -> Vec<u64> {
+        let mut result = Vec::new(env);
+
+        let count_key = if is_payer {
+            DataKey::EscrowPayerIndexCount(address.clone())
+        } else {
+            DataKey::EscrowBeneficiaryIndexCount(address.clone())
+        };
+
+        let count: u64 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let effective_limit = u64::from(limit.min(MAX_PAGE_SIZE));
+
+        if effective_limit == 0 || start >= count {
+            return result;
+        }
+
+        let end = start.saturating_add(effective_limit).min(count);
+        let page_size = u64::from(MAX_PAGE_SIZE);
+
+        for offset in start..end {
+            let page_number = offset / page_size;
+            let slot = (offset % page_size) as u32;
+
+            let page_key = if is_payer {
+                DataKey::EscrowPayerIndex(address.clone(), page_number)
+            } else {
+                DataKey::EscrowBeneficiaryIndex(address.clone(), page_number)
+            };
+
+            let ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&page_key)
+                .unwrap_or(Vec::new(env));
+
+            if let Some(escrow_id) = ids.get(slot) {
+                if let Some(record) = env
+                    .storage()
+                    .persistent()
+                    .get::<DataKey, EscrowRecord>(&DataKey::Escrow(escrow_id))
+                {
+                    let matches_address = if is_payer {
+                        record.payer == *address
+                    } else {
+                        record.beneficiary == *address
+                    };
+
+                    if matches_address {
+                        result.push_back(escrow_id);
+                    }
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Returns escrow IDs indexed by payer, using a zero-based start offset.
+    pub fn get_escrows_by_payer(env: Env, payer: Address, start: u64, limit: u32) -> Vec<u64> {
+        Self::get_escrows_by_address(&env, &payer, start, limit, true)
+    }
+
+    /// Returns escrow IDs indexed by current beneficiary, using a zero-based start offset.
+    pub fn get_escrows_by_beneficiary(
+        env: Env,
+        beneficiary: Address,
+        start: u64,
+        limit: u32,
+    ) -> Vec<u64> {
+        Self::get_escrows_by_address(&env, &beneficiary, start, limit, false)
+    }
+
     /// Paginated, read-only audit export of escrow records.
     pub fn get_escrows_paginated(env: Env, start_id: u64, limit: u32) -> Vec<EscrowEntry> {
         let mut page: Vec<EscrowEntry> = Vec::new(&env);
@@ -3960,6 +4097,10 @@ impl EscrowGate {
 
             let key = DataKey::Escrow(counter);
             Self::save_escrow_record(&env, counter, &mut record);
+
+            Self::append_escrow_index(&env, &item.payer, counter, true)?;
+            Self::append_escrow_index(&env, &item.beneficiary, counter, false)?;
+
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,
