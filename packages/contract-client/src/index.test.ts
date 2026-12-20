@@ -1219,3 +1219,130 @@ describe("createEscrowWithParams & EscrowInitParamsInput", () => {
     );
   });
 });
+
+describe("Mutual dispute settlement helpers (proposeSettlementBy & acceptSettlementBy)", () => {
+  const validContractId =
+    "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+  const validConfig = {
+    contractId: validContractId,
+    rpcUrl: "https://soroban-testnet.stellar.org",
+    networkPassphrase: "Test SDF Network ; September 2015",
+  };
+  const payer = Keypair.random().publicKey();
+  const beneficiary = Keypair.random().publicKey();
+  const U64_MAX = (1n << 64n) - 1n;
+
+  test("proposeSettlementBy encodes u64 escrow_id, Address caller, and u32 payer_bps", () => {
+    const client = new EscrowGateClient(validConfig);
+
+    for (const payerBps of [0, 5_000, 10_000]) {
+      const op = client.proposeSettlementBy({
+        escrowId: 42n,
+        caller: payer,
+        payerBps,
+      });
+
+      const roundTripped = xdr.Operation.fromXDR(op.toXDR());
+      assert.strictEqual(roundTripped.body.type, "invokeHostFunction");
+      const hostFn = roundTripped.body.invokeHostFunctionOp.hostFunction;
+      assert.strictEqual(hostFn.type, "hostFunctionTypeInvokeContract");
+      assert.strictEqual(
+        hostFn.invokeContract.functionName.toString(),
+        "propose_settlement_by"
+      );
+
+      const args = hostFn.invokeContract.args;
+      assert.strictEqual(args.length, 3);
+      assert.strictEqual(args[0].type, "scvU64");
+      assert.strictEqual(args[1].type, "scvAddress");
+      assert.strictEqual(args[2].type, "scvU32");
+      assert.strictEqual(scValToNative(args[0]), 42n);
+      assert.strictEqual(scValToNative(args[1]), payer);
+      assert.strictEqual(scValToNative(args[2]), payerBps);
+    }
+  });
+
+  test("proposeSettlementBy validates payerBps range (0..10_000), escrowId, and caller", () => {
+    const client = new EscrowGateClient(validConfig);
+
+    for (const invalidBps of [-1, 10_001, 50.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () =>
+          client.proposeSettlementBy({
+            escrowId: 1n,
+            caller: payer,
+            payerBps: invalidBps,
+          }),
+        /payerBps must be an integer between 0 and 10000/
+      );
+    }
+
+    assert.throws(
+      () =>
+        client.proposeSettlementBy({
+          escrowId: -1n,
+          caller: payer,
+          payerBps: 5_000,
+        }),
+      /escrowId must be a non-negative u64 bigint/
+    );
+    assert.throws(
+      () =>
+        client.proposeSettlementBy({
+          escrowId: U64_MAX + 1n,
+          caller: payer,
+          payerBps: 5_000,
+        }),
+      /escrowId must be a non-negative u64 bigint/
+    );
+    for (const badCaller of ["", "INVALID", ` ${payer}`, `${payer} `]) {
+      assert.throws(
+        () =>
+          client.proposeSettlementBy({
+            escrowId: 1n,
+            caller: badCaller,
+            payerBps: 5_000,
+          }),
+        /Invalid caller address/
+      );
+    }
+  });
+
+  test("acceptSettlementBy encodes u64 escrow_id and Address caller and validates inputs", () => {
+    const client = new EscrowGateClient(validConfig);
+    const op = client.acceptSettlementBy({
+      escrowId: 99n,
+      caller: beneficiary,
+    });
+
+    const roundTripped = xdr.Operation.fromXDR(op.toXDR());
+    assert.strictEqual(roundTripped.body.type, "invokeHostFunction");
+    const hostFn = roundTripped.body.invokeHostFunctionOp.hostFunction;
+    assert.strictEqual(hostFn.type, "hostFunctionTypeInvokeContract");
+    assert.strictEqual(
+      hostFn.invokeContract.functionName.toString(),
+      "accept_settlement_by"
+    );
+
+    const args = hostFn.invokeContract.args;
+    assert.strictEqual(args.length, 2);
+    assert.strictEqual(args[0].type, "scvU64");
+    assert.strictEqual(args[1].type, "scvAddress");
+    assert.strictEqual(scValToNative(args[0]), 99n);
+    assert.strictEqual(scValToNative(args[1]), beneficiary);
+
+    assert.throws(
+      () => client.acceptSettlementBy({ escrowId: -1n, caller: beneficiary }),
+      /escrowId must be a non-negative u64 bigint/
+    );
+    assert.throws(
+      () =>
+        client.acceptSettlementBy({ escrowId: U64_MAX + 1n, caller: beneficiary }),
+      /escrowId must be a non-negative u64 bigint/
+    );
+    assert.throws(
+      () => client.acceptSettlementBy({ escrowId: 1n, caller: "BAD_ADDR" }),
+      /Invalid caller address/
+    );
+  });
+});
