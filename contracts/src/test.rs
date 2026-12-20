@@ -6503,3 +6503,153 @@ fn test_preview_payout_matches_release_to_anchor_settlement() {
     assert_eq!(token_client.balance(&anchor), 19_600);
     assert_eq!(token_client.balance(&contract_id), 0);
 }
+
+#[test]
+fn test_extend_lock_duration_updates_deadline_and_emits_event() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, _, _, payer, _, escrow_id) = setup_funded_escrow(&env, 200, 10_000);
+
+    let before = client.get_escrow(&escrow_id);
+    assert_eq!(before.unlock_timestamp, 1_000);
+
+    client.extend_lock_duration(&escrow_id, &payer, &500);
+
+    // Capture events before another contract invocation replaces the event set.
+    let events = env.events().all();
+
+    let after = client.get_escrow(&escrow_id);
+    assert_eq!(after.unlock_timestamp, 1_500);
+    assert_eq!(after.payer, before.payer);
+    assert_eq!(after.beneficiary, before.beneficiary);
+    assert_eq!(after.amount, before.amount);
+    assert_eq!(after.status, EscrowStatus::Funded);
+
+    let event = events
+        .iter()
+        .find(|event| {
+            if event.0 != contract_id || event.1.len() != 2 {
+                return false;
+            }
+            let topic = Symbol::try_from_val(&env, &event.1.get(0).unwrap());
+            let id = u64::try_from_val(&env, &event.1.get(1).unwrap());
+            topic == Ok(Symbol::new(&env, "lock_extended")) && id == Ok(escrow_id)
+        })
+        .expect("lock_extended event not found");
+
+    let (previous, updated, extra): (u64, u64, u64) =
+        <(u64, u64, u64)>::try_from_val(&env, &event.2).unwrap();
+
+    assert_eq!(previous, 1_000);
+    assert_eq!(updated, 1_500);
+    assert_eq!(extra, 500);
+}
+
+#[test]
+fn test_extend_lock_duration_rejects_non_payer() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, _, _, _, _, escrow_id) = setup_funded_escrow(&env, 200, 10_000);
+    let other_caller = Address::generate(&env);
+
+    assert_eq!(
+        client.try_extend_lock_duration(&escrow_id, &other_caller, &100),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+}
+
+#[test]
+fn test_extend_lock_duration_rejects_zero_extra_seconds() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, _, _, payer, _, escrow_id) = setup_funded_escrow(&env, 200, 10_000);
+
+    assert_eq!(
+        client.try_extend_lock_duration(&escrow_id, &payer, &0),
+        Err(Ok(EscrowError::ZeroAmount))
+    );
+}
+
+#[test]
+fn test_extend_lock_duration_rejects_expired_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, _, _, payer, _, escrow_id) = setup_funded_escrow(&env, 200, 10_000);
+
+    env.ledger().with_mut(|ledger| ledger.timestamp = 1_000);
+
+    assert_eq!(
+        client.try_extend_lock_duration(&escrow_id, &payer, &100),
+        Err(Ok(EscrowError::UnlockTimePassed))
+    );
+}
+
+#[test]
+fn test_extend_lock_duration_rejects_non_funded_escrow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &200);
+
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &BytesN::from_array(&env, &[42u8; 32]),
+        &1_000,
+    );
+
+    client.release_to_anchor(&escrow_id, &payer, &anchor);
+
+    assert_eq!(
+        client.try_extend_lock_duration(&escrow_id, &payer, &100),
+        Err(Ok(EscrowError::InvalidStatus))
+    );
+}
+
+#[test]
+fn test_extend_lock_duration_rejects_timestamp_overflow() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &200);
+
+    env.ledger().with_mut(|ledger| ledger.timestamp = 0);
+
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &BytesN::from_array(&env, &[43u8; 32]),
+        &u64::MAX,
+    );
+
+    assert_eq!(
+        client.try_extend_lock_duration(&escrow_id, &payer, &1),
+        Err(Ok(EscrowError::ArithmeticOverflow))
+    );
+}
+
+#[test]
+fn test_extend_lock_duration_requires_payer_auth() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _, _, _, payer, _, escrow_id) = setup_funded_escrow(&env, 200, 10_000);
+
+    client.extend_lock_duration(&escrow_id, &payer, &100);
+
+    let auths = env.auths();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].0, payer);
+}
