@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use crate::types::{DisbursementCommitment, EscrowEntry, EscrowInitParams};
+use crate::types::{ContractSummary, DisbursementCommitment, EscrowEntry, EscrowInitParams};
 use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events as _, Ledger as _},
@@ -6502,4 +6502,67 @@ fn test_preview_payout_matches_release_to_anchor_settlement() {
     assert_eq!(token_client.balance(&treasury), 359);
     assert_eq!(token_client.balance(&anchor), 19_600);
     assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_contract_summary_tracks_escrow_lifecycle_counts() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &0);
+
+    assert_eq!(client.get_escrow_count(), 0);
+    assert_eq!(
+        client.get_contract_summary(),
+        ContractSummary {
+            total_escrows: 0,
+            funded_escrows: 0,
+            disbursed_escrows: 0,
+            refunded_escrows: 0,
+            disputed_escrows: 0,
+        }
+    );
+
+    let profile = BytesN::from_array(&env, &[0xA5; 32]);
+    let released_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &3_600,
+    );
+    let refunded_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile,
+        &3_600,
+    );
+    let batch_ids = client.batch_create_escrows(&vec![
+        &env,
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 3),
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 4),
+    ]);
+
+    assert_eq!(batch_ids.len(), 2);
+    assert_eq!(client.get_escrow_count(), 4);
+    let created = client.get_contract_summary();
+    assert_eq!(created.total_escrows, 4);
+    assert_eq!(created.funded_escrows, 4);
+    assert_eq!(created.disbursed_escrows, 0);
+    assert_eq!(created.refunded_escrows, 0);
+    assert_eq!(created.disputed_escrows, 0);
+
+    client.release_to_anchor(&released_id, &payer, &anchor);
+    client.cancel_escrow(&refunded_id, &payer);
+
+    let completed = client.get_contract_summary();
+    assert_eq!(completed.total_escrows, 4);
+    assert_eq!(completed.funded_escrows, 2);
+    assert_eq!(completed.disbursed_escrows, 1);
+    assert_eq!(completed.refunded_escrows, 1);
+    assert_eq!(completed.disputed_escrows, 0);
 }
