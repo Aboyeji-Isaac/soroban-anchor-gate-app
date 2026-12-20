@@ -1049,164 +1049,201 @@ export function escrowInitParamsToScVal(
   ]);
 }
 
-/**
- * Encodes an {@link EscrowStream} as the contract's `EscrowStream` struct (`scvMap`).
- *
- * @param stream - Stream record to validate and encode.
- * @returns The canonical `scvMap` with lexicographically sorted symbol keys.
- * @throws {Error} If any field is malformed, non-positive, or out of range.
- */
-export function escrowStreamToScVal(stream: EscrowStream): xdr.ScVal {
-  const label = "EscrowStream";
-  assertRecord(stream, label);
-  assertKnownFields(
-    stream,
-    [
-      "payer",
-      "beneficiary",
-      "token",
-      "ratePerSecond",
-      "lastWithdrawn",
-      "endTime",
-      "terminated",
-    ],
-    label
-  );
+/** A single leg of a split payout commitment. */
+export interface DisbursementCommitment {
+  /** Stellar account receiving this leg. */
+  recipient: string;
+  /** Amount in token smallest units (`i128`, must be positive). */
+  amount: bigint;
+  /** 32-byte commitment hash as 64 hex characters. */
+  commitmentHashHex: string;
+}
 
-  const rateScVal = toWideIntScVal(
-    stream.ratePerSecond,
-    "i128",
-    "ratePerSecond"
-  );
-  if (stream.ratePerSecond <= 0n) {
-    throw new Error("ratePerSecond must be greater than zero");
-  }
+/** One row of a paginated escrow audit export. */
+export interface EscrowEntry {
+  /** Escrow identifier (`u64`). */
+  escrowId: bigint;
+  /** Decoded escrow record. */
+  record: Escrow;
+}
 
+/** Collateral record for an anchor's on-chain stake. */
+export interface AnchorStake {
+  /** Token contract address used for the stake. */
+  token: string;
+  /** Staked amount in token smallest units (`i128`). */
+  amount: bigint;
+  /** Unix timestamp in seconds when the stake was recorded (`u64`). */
+  stakedAt: bigint;
+}
+
+/** A single hop in a cross-currency swap route. */
+export interface SwapRoute {
+  /** Router contract address. */
+  router: string;
+  /** Token path (at least 2 addresses). */
+  tokenPath: string[];
+  /** Minimum return amount (`i128`, must be positive). */
+  minReturnAmount: bigint;
+}
+
+export function disbursementCommitmentToScVal(
+  commitment: DisbursementCommitment
+): xdr.ScVal {
+  const label = "DisbursementCommitment";
+  assertRecord(commitment, label);
+  assertKnownFields(commitment, ["recipient", "amount", "commitmentHashHex"], label);
   return structToScVal([
-    ["payer", toAddressScVal(stream.payer, "payer")],
-    ["beneficiary", toAddressScVal(stream.beneficiary, "beneficiary")],
-    ["token", toAddressScVal(stream.token, "token")],
-    ["rate_per_second", rateScVal],
-    [
-      "last_withdrawn",
-      toWideIntScVal(stream.lastWithdrawn, "u64", "lastWithdrawn"),
-    ],
-    ["end_time", toWideIntScVal(stream.endTime, "u64", "endTime")],
-    ["terminated", toBoolScVal(stream.terminated, "terminated")],
+    ["recipient", toAddressScVal(commitment.recipient, "recipient")],
+    ["amount", toWideIntScVal(commitment.amount, "i128", "amount")],
+    ["commitment_hash", toBytesN32ScVal(commitment.commitmentHashHex, "commitmentHashHex")],
   ]);
 }
 
-/**
- * Decodes the contract's `EscrowStream` struct (`scvMap`) into an
- * {@link EscrowStream}.
- *
- * Unknown fields are ignored for forward compatibility, while every declared
- * field is strictly type-checked against its Soroban XDR width.
- *
- * @param scVal - Struct returned by `get_stream` or contract storage.
- * @returns The validated recurring payment stream record.
- * @throws {Error} If the value is not a struct or any field is missing or
- *   malformed.
- */
-export function decodeEscrowStream(scVal: xdr.ScVal): EscrowStream {
-  const label = "EscrowStream";
+export function scValToDisbursementCommitment(scVal: xdr.ScVal): DisbursementCommitment {
+  const label = "DisbursementCommitment";
   const fields = structFields(scVal, label);
-
-  const ratePerSecond = wideIntFromScVal(
-    requireField(fields, "rate_per_second", label),
-    "i128",
-    "rate_per_second"
-  );
-  if (ratePerSecond <= 0n) {
-    throw new Error("rate_per_second must be greater than zero");
-  }
-
   return {
-    payer: addressFromScVal(requireField(fields, "payer", label), "payer"),
-    beneficiary: addressFromScVal(
-      requireField(fields, "beneficiary", label),
-      "beneficiary"
-    ),
-    token: addressFromScVal(requireField(fields, "token", label), "token"),
-    ratePerSecond,
-    lastWithdrawn: wideIntFromScVal(
-      requireField(fields, "last_withdrawn", label),
-      "u64",
-      "last_withdrawn"
-    ),
-    endTime: wideIntFromScVal(
-      requireField(fields, "end_time", label),
-      "u64",
-      "end_time"
-    ),
-    terminated: boolFromScVal(
-      requireField(fields, "terminated", label),
-      "terminated"
-    ),
+    recipient: addressFromScVal(requireField(fields, "recipient", label), "recipient"),
+    amount: wideIntFromScVal(requireField(fields, "amount", label), "i128", "amount"),
+    commitmentHashHex: bytesN32FromScVal(requireField(fields, "commitment_hash", label), "commitment_hash"),
   };
 }
 
-/**
- * Computes the total token amount locked for a recurring payment stream using
- * exact `bigint` arithmetic, matching the contract's
- * `rate_per_second.checked_mul(i128::from(duration))`.
- *
- * @param ratePerSecond - Positive token units per second (`i128`).
- * @param durationSeconds - Positive stream duration in seconds (`u64`).
- * @returns Total stream funding amount (`ratePerSecond * durationSeconds`).
- * @throws {Error} If either input is non-positive, out of Soroban integer
- *   bounds, or their product overflows `i128`.
- */
-export function calculateStreamTotalAmount(
-  ratePerSecond: bigint,
-  durationSeconds: bigint
-): bigint {
-  toWideIntScVal(ratePerSecond, "i128", "ratePerSecond");
-  if (ratePerSecond <= 0n) {
-    throw new Error("ratePerSecond must be greater than zero");
+export function disbursementCommitmentsToScVal(
+  commitments: DisbursementCommitment[]
+): xdr.ScVal {
+  if (!Array.isArray(commitments)) {
+    throw new Error("commitments must be an array");
   }
-  toWideIntScVal(durationSeconds, "u64", "durationSeconds");
-  if (durationSeconds <= 0n) {
-    throw new Error("durationSeconds must be greater than zero");
+  if (commitments.length < 1 || commitments.length > 20) {
+    throw new Error("commitments.length must be between 1 and 20");
   }
-  const total = ratePerSecond * durationSeconds;
-  if (total > I128_MAX) {
-    throw new Error("Stream total amount exceeds i128 maximum (overflow)");
+  for (const c of commitments) {
+    if (c.amount <= 0n) {
+      throw new Error("commitment amount must be positive");
+    }
   }
-  return total;
+  return xdr.ScVal.scvVec(
+    commitments.map((c) => disbursementCommitmentToScVal(c))
+  );
 }
 
-/**
- * Computes the withdrawable token amount accrued on a stream at `nowTimestamp`
- * using exact `bigint` arithmetic, matching the contract's `stream_withdraw`
- * calculation (`min(now, end_time) - last_withdrawn`).
- *
- * @param stream - Decoded {@link EscrowStream} record.
- * @param nowTimestamp - Current Unix ledger timestamp in seconds (`u64`).
- * @returns Accrued withdrawable token units (`0n` if nothing has accrued yet).
- * @throws {Error} If `nowTimestamp` is out of `u64` bounds, `ratePerSecond` is
- *   not a positive `i128`, or the accrued product overflows `i128`.
- */
-export function calculateStreamWithdrawable(
-  stream: EscrowStream,
-  nowTimestamp: bigint
-): bigint {
-  toWideIntScVal(nowTimestamp, "u64", "nowTimestamp");
-  toWideIntScVal(stream.ratePerSecond, "i128", "ratePerSecond");
-  if (stream.ratePerSecond <= 0n) {
-    throw new Error("ratePerSecond must be greater than zero");
+export function scValToDisbursementCommitments(scVal: xdr.ScVal): DisbursementCommitment[] {
+  if (!(scVal instanceof xdr.ScVal) || scVal.type !== "scvVec" || !scVal.vec) {
+    throw new Error("commitments must be a Soroban vector ScVal");
   }
-  const withdrawUntil =
-    nowTimestamp < stream.endTime ? nowTimestamp : stream.endTime;
-  if (withdrawUntil <= stream.lastWithdrawn) {
-    return 0n;
+  return scVal.vec.map((item, index) =>
+    scValToDisbursementCommitment(item)
+  );
+}
+
+export function escrowEntryToScVal(entry: EscrowEntry): xdr.ScVal {
+  const label = "EscrowEntry";
+  assertRecord(entry, label);
+  assertKnownFields(entry, ["escrowId", "record"], label);
+  return structToScVal([
+    ["escrow_id", toWideIntScVal(entry.escrowId, "u64", "escrowId")],
+    ["record", escrowToScVal(entry.record)],
+  ]);
+}
+
+export function scValToEscrowEntry(scVal: xdr.ScVal): EscrowEntry {
+  const label = "EscrowEntry";
+  const fields = structFields(scVal, label);
+  return {
+    escrowId: wideIntFromScVal(requireField(fields, "escrow_id", label), "u64", "escrowId"),
+    record: scValToEscrow(requireField(fields, "record", label)),
+  };
+}
+
+export function scValToEscrowsPaginated(scVal: xdr.ScVal): EscrowEntry[] {
+  if (!(scVal instanceof xdr.ScVal) || scVal.type !== "scvVec" || !scVal.vec) {
+    throw new Error("escrows must be a Soroban vector ScVal");
   }
-  const elapsed = withdrawUntil - stream.lastWithdrawn;
-  const amount = stream.ratePerSecond * elapsed;
-  if (amount > I128_MAX) {
-    throw new Error(
-      "Stream withdrawable amount exceeds i128 maximum (overflow)"
-    );
+  return scVal.vec.map((item, index) => scValToEscrowEntry(item));
+}
+
+export function anchorStakeToScVal(stake: AnchorStake): xdr.ScVal {
+  const label = "AnchorStake";
+  assertRecord(stake, label);
+  assertKnownFields(stake, ["token", "amount", "stakedAt"], label);
+  return structToScVal([
+    ["token", toAddressScVal(stake.token, "token")],
+    ["amount", toWideIntScVal(stake.amount, "i128", "amount")],
+    ["staked_at", toWideIntScVal(stake.stakedAt, "u64", "stakedAt")],
+  ]);
+}
+
+export function scValToAnchorStake(scVal: xdr.ScVal): AnchorStake {
+  const label = "AnchorStake";
+  const fields = structFields(scVal, label);
+  return {
+    token: addressFromScVal(requireField(fields, "token", label), "token"),
+    amount: wideIntFromScVal(requireField(fields, "amount", label), "i128", "amount"),
+    stakedAt: wideIntFromScVal(requireField(fields, "staked_at", label), "u64", "stakedAt"),
+  };
+}
+
+export function swapRouteToScVal(route: SwapRoute): xdr.ScVal {
+  const label = "SwapRoute";
+  assertRecord(route, label);
+  assertKnownFields(route, ["router", "tokenPath", "minReturnAmount"], label);
+  if (route.tokenPath.length < 2) {
+    throw new Error("tokenPath must have at least 2 entries");
   }
-  return amount;
+  if (route.minReturnAmount <= 0n) {
+    throw new Error("minReturnAmount must be greater than zero");
+  }
+  return structToScVal([
+    ["router", toAddressScVal(route.router, "router")],
+    ["token_path", xdr.ScVal.scvVec(route.tokenPath.map((t, i) => toAddressScVal(t, `tokenPath[${i}]`)))],
+    ["min_return_amount", toWideIntScVal(route.minReturnAmount, "i128", "minReturnAmount")],
+  ]);
+}
+
+export function scValToSwapRoute(scVal: xdr.ScVal): SwapRoute {
+  const label = "SwapRoute";
+  const fields = structFields(scVal, label);
+  const tokenPathVal = requireField(fields, "token_path", label);
+  if (!(tokenPathVal instanceof xdr.ScVal) || tokenPathVal.type !== "scvVec" || !tokenPathVal.vec) {
+    throw new Error("token_path must be a Soroban vector ScVal");
+  }
+  const tokenPath = tokenPathVal.vec.map((item, i) =>
+    addressFromScVal(item, `token_path[${i}]`)
+  );
+  if (tokenPath.length < 2) {
+    throw new Error("token_path must have at least 2 entries");
+  }
+  return {
+    router: addressFromScVal(requireField(fields, "router", label), "router"),
+    tokenPath,
+    minReturnAmount: wideIntFromScVal(requireField(fields, "min_return_amount", label), "i128", "minReturnAmount"),
+  };
+}
+
+export function kycAttestationToScVal(attestation: {
+  profileHashHex: string;
+  oraclePublicKeyHex: string;
+  attestedAt: bigint;
+}): xdr.ScVal {
+  return structToScVal([
+    ["profile_hash", toBytesN32ScVal(attestation.profileHashHex, "profileHashHex")],
+    ["oracle_pubkey", toBytesN32ScVal(attestation.oraclePublicKeyHex, "oraclePublicKeyHex")],
+    ["attested_at", toWideIntScVal(attestation.attestedAt, "u64", "attestedAt")],
+  ]);
+}
+
+export function scValToKycAttestation(scVal: xdr.ScVal): {
+  profileHashHex: string;
+  oraclePublicKeyHex: string;
+  attestedAt: bigint;
+} {
+  const label = "KycAttestation";
+  const fields = structFields(scVal, label);
+  return {
+    profileHashHex: bytesN32FromScVal(requireField(fields, "profile_hash", label), "profile_hash"),
+    oraclePublicKeyHex: bytesN32FromScVal(requireField(fields, "oracle_pubkey", label), "oracle_pubkey"),
+    attestedAt: wideIntFromScVal(requireField(fields, "attested_at", label), "u64", "attestedAt"),
+  };
 }

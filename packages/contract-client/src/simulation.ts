@@ -69,6 +69,15 @@ export class CreateEscrowSimulationError extends Error {
   /** Structured JSON-RPC or transport code, when the SDK exposes one. */
   public readonly rpcCode?: number | string;
 
+  /** Raw diagnostic events preserved from the simulation response. */
+  public readonly diagnosticEvents?: unknown[];
+  /** Alias for {@link diagnosticEvents}. */
+  public readonly rawDiagnosticEvents?: unknown[];
+  /** Alias for {@link diagnosticEvents}. */
+  public readonly events?: unknown[];
+  /** Structured failure details. */
+  public readonly details?: SimulationFailureDetails;
+
   constructor(
     message: string,
     kind: CreateEscrowSimulationErrorKind,
@@ -77,6 +86,9 @@ export class CreateEscrowSimulationError extends Error {
       contractErrorName?: string;
       rpcMessage?: string;
       rpcCode?: number | string;
+      diagnosticEvents?: unknown[];
+      rawDiagnosticEvents?: unknown[];
+      events?: unknown[];
     } = {}
   ) {
     super(message);
@@ -86,7 +98,38 @@ export class CreateEscrowSimulationError extends Error {
     this.contractErrorName = details.contractErrorName;
     this.rpcMessage = details.rpcMessage;
     this.rpcCode = details.rpcCode;
+    const rawEvents =
+      details.diagnosticEvents ?? details.rawDiagnosticEvents ?? details.events;
+    this.diagnosticEvents = rawEvents;
+    this.rawDiagnosticEvents = rawEvents;
+    this.events = rawEvents;
+    this.details = {
+      contractErrorCode: details.contractErrorCode,
+      contractErrorName: details.contractErrorName,
+      rpcMessage: details.rpcMessage,
+      rpcCode: details.rpcCode,
+      diagnosticEvents: rawEvents,
+      rawDiagnosticEvents: rawEvents,
+      events: rawEvents,
+    };
   }
+}
+
+export interface SimulationFailureDetails {
+  /** Contract error number from the Soroban host response, when present. */
+  contractErrorCode?: number;
+  /** Name mapped from the Anchor Gate contract's documented error enum. */
+  contractErrorName?: string;
+  /** Sanitized RPC or simulation message, when the server provided one. */
+  rpcMessage?: string;
+  /** Structured JSON-RPC or transport code, when the SDK exposes one. */
+  rpcCode?: number | string;
+  /** Raw diagnostic events preserved from the simulation response. */
+  diagnosticEvents?: unknown[];
+  /** Alias for {@link diagnosticEvents}. */
+  rawDiagnosticEvents?: unknown[];
+  /** Alias for {@link diagnosticEvents}. */
+  events?: unknown[];
 }
 
 /**
@@ -220,6 +263,20 @@ const ESCROW_ERROR_DIAGNOSTICS: Record<
     name: "MigrationFailed",
     description: "The contract migration could not be completed.",
   },
+  25: { name: "HourlyVolumeLimitExceeded", description: "The hourly transfer volume limit has been exceeded." },
+  26: { name: "InvalidVolumeLimit", description: "The configured volume limit is invalid." },
+  27: { name: "ReentrancyDetected", description: "The contract blocked a re-entrant call." },
+  28: { name: "InvalidPreimage", description: "The supplied preimage does not match the escrow's hashlock." },
+  29: { name: "HashlockNotSet", description: "The escrow has no hashlock configured." },
+  30: { name: "SecondaryBeneficiaryNotFound", description: "The escrow's secondary beneficiary is not registered." },
+  31: { name: "InvalidKycSignature", description: "The supplied KYC signature is invalid." },
+  32: { name: "KycAttestationExpired", description: "The KYC attestation has expired." },
+  33: { name: "KycNotVerified", description: "No KYC attestation has been recorded for the user." },
+  34: { name: "SwapFailed", description: "The cross-currency swap could not be completed." },
+  35: { name: "SlippageExceeded", description: "The swap result fell below the configured slippage limit." },
+  36: { name: "InsufficientStake", description: "The anchor's staked collateral is insufficient." },
+  37: { name: "StakeCooldownNotMet", description: "The anchor stake cooldown period has not elapsed." },
+  38: { name: "NoStakeFound", description: "No stake record exists for the anchor." },
 };
 
 const CONTRACT_ERROR_PATTERN = /\bError\(Contract,\s*#(\d+)\)/;
@@ -356,7 +413,7 @@ function simulationError(
     return new CreateEscrowSimulationError(
       `Escrow simulation failed: ${safeMessage || "the RPC returned no details"}`,
       "simulation",
-      { rpcMessage: safeMessage }
+      { rpcMessage: safeMessage, diagnosticEvents: Array.isArray(events) ? events : undefined }
     );
   }
 
@@ -365,7 +422,7 @@ function simulationError(
     return new CreateEscrowSimulationError(
       `Escrow simulation failed with unknown contract error #${code}. ${safeMessage}`,
       "simulation",
-      { contractErrorCode: code, rpcMessage: safeMessage }
+      { contractErrorCode: code, rpcMessage: safeMessage, diagnosticEvents: Array.isArray(events) ? events : undefined }
     );
   }
 
@@ -373,7 +430,7 @@ function simulationError(
     return new CreateEscrowSimulationError(
       `Escrow simulation failed with contract error #${code}; RPC diagnostics did not confirm that the Anchor Gate contract raised it.`,
       "simulation",
-      { contractErrorCode: code, rpcMessage: safeMessage }
+      { contractErrorCode: code, rpcMessage: safeMessage, diagnosticEvents: Array.isArray(events) ? events : undefined }
     );
   }
 
@@ -384,6 +441,7 @@ function simulationError(
       contractErrorCode: code,
       contractErrorName: known.name,
       rpcMessage: safeMessage,
+      diagnosticEvents: Array.isArray(events) ? events : undefined,
     }
   );
 }
