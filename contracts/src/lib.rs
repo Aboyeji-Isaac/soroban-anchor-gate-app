@@ -246,10 +246,13 @@ impl EscrowGate {
 
         let previous_key = DataKey::EscrowStatusCount(record.status.clone());
         let previous_count: u64 = env.storage().instance().get(&previous_key).unwrap_or(0);
-        let updated_previous = previous_count
-            .checked_sub(1)
-            .ok_or(EscrowError::ArithmeticOverflow)?;
-        env.storage().instance().set(&previous_key, &updated_previous);
+        // A zero count can occur when upgrading a deployment created before
+        // status counters existed. Preserve transition availability in that case.
+        if previous_count > 0 {
+            env.storage()
+                .instance()
+                .set(&previous_key, &(previous_count - 1));
+        }
 
         Self::increment_escrow_status_count(env, next_status.clone(), 1)?;
         record.status = next_status;
