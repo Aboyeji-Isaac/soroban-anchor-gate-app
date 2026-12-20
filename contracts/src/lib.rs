@@ -9,9 +9,8 @@ mod test;
 use crate::errors::EscrowError;
 use crate::types::{
     AnchorStake, ContractSummary, DataKey, DisbursementCommitment, EscrowEntry, EscrowInitParams,
-    EscrowRecord,
-    EscrowStatus, EscrowStream, EscrowTerms, KycAttestation, SettlementProposal, SwapRoute,
-    VolumeTracker, WhitelistProposal,
+    EscrowRecord, EscrowStatus, EscrowStream, EscrowTerms, KycAttestation, SettlementProposal,
+    SwapRoute, VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
     contract, contractclient, contractimpl, symbol_short, token, xdr::ToXdr, Address, Bytes,
@@ -766,22 +765,18 @@ impl EscrowGate {
         env.storage().instance().set(&DataKey::Treasury, &treasury);
         env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
         env.storage().instance().set(&DataKey::EscrowCounter, &0u64);
-        env.storage().instance().set(
-            &DataKey::EscrowStatusCount(EscrowStatus::Funded),
-            &0u64,
-        );
-        env.storage().instance().set(
-            &DataKey::EscrowStatusCount(EscrowStatus::Disbursed),
-            &0u64,
-        );
-        env.storage().instance().set(
-            &DataKey::EscrowStatusCount(EscrowStatus::Refunded),
-            &0u64,
-        );
-        env.storage().instance().set(
-            &DataKey::EscrowStatusCount(EscrowStatus::Disputed),
-            &0u64,
-        );
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Funded), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Disbursed), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Refunded), &0u64);
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowStatusCount(EscrowStatus::Disputed), &0u64);
         env.storage().instance().set(&DataKey::StreamCounter, &0u64);
         env.storage()
             .instance()
