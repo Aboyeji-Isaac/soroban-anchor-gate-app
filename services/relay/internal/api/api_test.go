@@ -6,6 +6,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -215,6 +219,165 @@ func TestAPIServer_OpenAPISpecificationEndpoint(t *testing.T) {
 
 	if spec["openapi"] != "3.0.3" {
 		t.Fatalf("expected openapi version '3.0.3', got %v", spec["openapi"])
+	}
+}
+
+func TestOpenAPI_SpecIsValidJSONAndCoversRegisteredRoutes(t *testing.T) {
+	var spec struct {
+		OpenAPI    string                                `json:"openapi"`
+		Paths      map[string]map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(openAPISpec, &spec); err != nil {
+		t.Fatalf("openapi.json is not valid JSON: %v", err)
+	}
+	if spec.OpenAPI != "3.0.3" {
+		t.Fatalf("expected openapi 3.0.3, got %q", spec.OpenAPI)
+	}
+	if len(spec.Paths) == 0 {
+		t.Fatal("expected at least one documented path")
+	}
+
+	// Extract every route registered in server.go's Handler().
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not resolve test file path")
+	}
+	serverSrc, err := os.ReadFile(filepath.Join(filepath.Dir(thisFile), "server.go"))
+	if err != nil {
+		t.Fatalf("could not read server.go: %v", err)
+	}
+	handleFuncRe := regexp.MustCompile(`mux\.HandleFunc\("([^"]+)"`)
+	matches := handleFuncRe.FindAllStringSubmatch(string(serverSrc), -1)
+	if len(matches) == 0 {
+		t.Fatal("no mux.HandleFunc routes found in server.go")
+	}
+
+	var routes []string
+	for _, m := range matches {
+		route := m[1]
+		if route == "/" {
+			// Root is the JSON 404 catch-all, not a resource route.
+			continue
+		}
+		if strings.HasSuffix(route, "/") {
+			route += "{id}"
+		}
+		routes = append(routes, route)
+	}
+	// /metrics is registered on the outer mux in cmd/relay/main.go.
+	routes = append(routes, "/metrics")
+
+	for _, route := range routes {
+		methods, exists := spec.Paths[route]
+		if !exists {
+			t.Errorf("openapi.json is missing registered route %q", route)
+			continue
+		}
+		if len(methods) == 0 {
+			t.Errorf("openapi.json route %q has no HTTP method documented", route)
+		}
+		for method, opRaw := range methods {
+			var op struct {
+				Responses map[string]json.RawMessage `json:"responses"`
+			}
+			if err := json.Unmarshal(opRaw, &op); err != nil {
+				t.Errorf("openapi.json %s %s has invalid operation JSON: %v", method, route, err)
+				continue
+			}
+			if _, ok := op.Responses["200"]; !ok {
+				t.Errorf("openapi.json %s %s is missing a 200 response schema", method, route)
+			}
+		}
+	}
+
+	// Validate every local $ref points to a declared component schema.
+	for _, ref := range collectSchemaRefs(t, spec.Paths) {
+		const prefix = "#/components/schemas/"
+		if !strings.HasPrefix(ref, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(ref, prefix)
+		if _, ok := spec.Components.Schemas[name]; !ok {
+			t.Errorf("openapi.json references undefined schema %q", name)
+		}
+	}
+}
+
+func collectSchemaRefs(t *testing.T, paths map[string]map[string]json.RawMessage) []string {
+	t.Helper()
+	var refs []string
+	var walk func(v interface{})
+	walk = func(v interface{}) {
+		switch node := v.(type) {
+		case map[string]interface{}:
+			for k, val := range node {
+				if k == "$ref" {
+					if s, ok := val.(string); ok {
+						refs = append(refs, s)
+					}
+					continue
+				}
+				walk(val)
+			}
+		case []interface{}:
+			for _, val := range node {
+				walk(val)
+			}
+		}
+	}
+
+	raw, err := json.Marshal(paths)
+	if err != nil {
+		t.Fatalf("marshal paths for ref validation: %v", err)
+	}
+	var generic interface{}
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatalf("unmarshal paths for ref validation: %v", err)
+	}
+	walk(generic)
+	return refs
+}
+
+func TestAPIServer_OpenAPIDocsEndpointsServeValidJSON(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+	handler := srv.Handler()
+
+	for _, path := range []string{"/openapi.json", "/swagger.json"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK for %s, got %d", path, rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("expected application/json Content-Type for %s, got %q", path, ct)
+			}
+
+			var doc struct {
+				OpenAPI string                 `json:"openapi"`
+				Paths   map[string]interface{} `json:"paths"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("%s returned invalid JSON: %v", path, err)
+			}
+			if doc.OpenAPI == "" || len(doc.Paths) == 0 {
+				t.Fatalf("%s returned incomplete OpenAPI document", path)
+			}
+
+			// Non-GET methods must be rejected.
+			reqPost := httptest.NewRequest(http.MethodPost, path, nil)
+			recPost := httptest.NewRecorder()
+			handler.ServeHTTP(recPost, reqPost)
+			if recPost.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("expected 405 Method Not Allowed for POST %s, got %d", path, recPost.Code)
+			}
+		})
 	}
 }
 
