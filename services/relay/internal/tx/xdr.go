@@ -3,11 +3,13 @@ package tx
 import (
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Stellar XDR discriminants required to wrap an inner TransactionV1Envelope in
@@ -26,6 +28,30 @@ const (
 	// maxDecoratedSignatures is the XDR bound on FeeBumpTransactionEnvelope
 	// signatures<20>.
 	maxDecoratedSignatures = 20
+
+	// precondNone is PRECOND_NONE for Transaction.cond.
+	precondNone int32 = 0
+	// memoNone is MEMO_NONE for Transaction.memo.
+	memoNone int32 = 0
+	// operationTypeInvokeHostFunction is OperationType::INVOKE_HOST_FUNCTION.
+	operationTypeInvokeHostFunction int32 = 24
+	// hostFunctionTypeInvokeContract is HostFunctionType::HOST_FUNCTION_TYPE_INVOKE_CONTRACT.
+	hostFunctionTypeInvokeContract int32 = 0
+	// scAddressTypeAccount is SCAddressType::SC_ADDRESS_TYPE_ACCOUNT.
+	scAddressTypeAccount int32 = 0
+	// scAddressTypeContract is SCAddressType::SC_ADDRESS_TYPE_CONTRACT.
+	scAddressTypeContract int32 = 1
+	// scValU64 is SCValType::SCV_U64.
+	scValU64 int32 = 5
+	// scValAddress is SCValType::SCV_ADDRESS.
+	scValAddress int32 = 18
+
+	// strKeyVersionAccountID is the Stellar StrKey version byte for G... public keys.
+	strKeyVersionAccountID byte = 6 << 3
+	// strKeyVersionContractID is the Stellar StrKey version byte for C... contract IDs.
+	strKeyVersionContractID byte = 2 << 3
+	// defaultInvokeFee is the fallback inclusion fee in stroops when omitted.
+	defaultInvokeFee uint32 = 100
 )
 
 // Errors returned while building a fee bump envelope.
@@ -41,7 +67,176 @@ var (
 	// ErrInvalidSignature is returned for a signature that is not exactly one
 	// 64-byte Ed25519 signature.
 	ErrInvalidSignature = errors.New("tx: fee bump signature must be 64 bytes")
+	// ErrInvalidContractID is returned when a Soroban contract ID is not a valid C... StrKey.
+	ErrInvalidContractID = errors.New("tx: invalid Soroban contract ID")
+	// ErrInvalidSourceAccount is returned when a transaction source public key is not 32 bytes.
+	ErrInvalidSourceAccount = errors.New("tx: source public key must be 32-byte ed25519 public key")
+	// ErrInvalidEscrowID is returned when an escrow ID is zero.
+	ErrInvalidEscrowID = errors.New("tx: escrow ID must be greater than zero")
 )
+
+// ClaimRefundTxParams specifies inputs for constructing a Soroban claim_refund invocation envelope.
+type ClaimRefundTxParams struct {
+	ContractID     string
+	SourcePublic   ed25519.PublicKey
+	EscrowID       uint64
+	SequenceNumber int64
+	Fee            uint32
+}
+
+// DecodeContractID decodes a Stellar Soroban C... StrKey contract address into its 32-byte hash.
+func DecodeContractID(contractID string) ([32]byte, error) {
+	return decodeStrKey(contractID, strKeyVersionContractID)
+}
+
+// DecodeAccountID decodes a Stellar G... StrKey account address into its 32-byte Ed25519 public key.
+func DecodeAccountID(accountID string) ([32]byte, error) {
+	return decodeStrKey(accountID, strKeyVersionAccountID)
+}
+
+func decodeStrKey(encoded string, expectedVersion byte) ([32]byte, error) {
+	var out [32]byte
+	clean := strings.TrimSpace(encoded)
+	if len(clean) != 56 {
+		return out, fmt.Errorf("%w: expected 56-character StrKey, got %d", ErrInvalidContractID, len(clean))
+	}
+
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(clean)
+	if err != nil {
+		return out, fmt.Errorf("%w: invalid base32 encoding: %v", ErrInvalidContractID, err)
+	}
+	if len(raw) != 35 {
+		return out, fmt.Errorf("%w: decoded length %d, expected 35", ErrInvalidContractID, len(raw))
+	}
+	if raw[0] != expectedVersion {
+		return out, fmt.Errorf("%w: unexpected StrKey version byte 0x%02x", ErrInvalidContractID, raw[0])
+	}
+
+	expectedCRC := binary.LittleEndian.Uint16(raw[33:35])
+	actualCRC := crc16XModem(raw[:33])
+	if expectedCRC != actualCRC {
+		return out, fmt.Errorf("%w: checksum mismatch", ErrInvalidContractID)
+	}
+
+	copy(out[:], raw[1:33])
+	return out, nil
+}
+
+func crc16XModem(data []byte) uint16 {
+	var crc uint16
+	for _, b := range data {
+		crc ^= uint16(b) << 8
+		for i := 0; i < 8; i++ {
+			if (crc & 0x8000) != 0 {
+				crc = (crc << 1) ^ 0x1021
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+// BuildClaimRefundTx builds a base64-encoded ENVELOPE_TYPE_TX TransactionV1Envelope
+// containing an InvokeHostFunctionOp invoking claim_refund(escrow_id, caller) on ContractID.
+func BuildClaimRefundTx(params ClaimRefundTxParams) (string, error) {
+	if len(params.SourcePublic) != ed25519.PublicKeySize {
+		return "", ErrInvalidSourceAccount
+	}
+	if params.EscrowID == 0 {
+		return "", ErrInvalidEscrowID
+	}
+
+	contractHash, err := DecodeContractID(params.ContractID)
+	if err != nil {
+		return "", err
+	}
+
+	fee := params.Fee
+	if fee == 0 {
+		fee = defaultInvokeFee
+	}
+
+	var callerKey [32]byte
+	copy(callerKey[:], params.SourcePublic)
+
+	var env xdrEncoder
+	// TransactionEnvelope::ENVELOPE_TYPE_TX (2)
+	env.int32(envelopeTypeTx)
+
+	// Transaction.sourceAccount (MuxedAccount KEY_TYPE_ED25519)
+	env.int32(keyTypeEd25519)
+	env.fixed(params.SourcePublic)
+
+	// Transaction.fee & seqNum
+	env.uint32(fee)
+	env.int64(params.SequenceNumber)
+
+	// Transaction.cond (PRECOND_NONE) & memo (MEMO_NONE)
+	env.int32(precondNone)
+	env.int32(memoNone)
+
+	// Transaction.operations<100>: 1 Operation
+	env.int32(1)
+	env.int32(0) // Operation.sourceAccount optional pointer = absent
+	env.int32(operationTypeInvokeHostFunction)
+
+	// InvokeHostFunctionOp.hostFunction (HOST_FUNCTION_TYPE_INVOKE_CONTRACT)
+	env.int32(hostFunctionTypeInvokeContract)
+
+	// InvokeContractArgs.contractAddress (SC_ADDRESS_TYPE_CONTRACT)
+	env.int32(scAddressTypeContract)
+	env.fixed(contractHash[:])
+
+	// InvokeContractArgs.functionName (SCSymbol)
+	env.str("claim_refund")
+
+	// InvokeContractArgs.args<2>: (escrow_id: u64, caller: Address)
+	env.int32(2)
+	env.scValU64(params.EscrowID)
+	env.scValAccountAddress(callerKey)
+
+	// InvokeHostFunctionOp.auth<> (empty)
+	env.int32(0)
+
+	// Transaction.ext (v0)
+	env.int32(0)
+
+	// TransactionV1Envelope.signatures<20> (unsigned = 0 signatures)
+	env.int32(0)
+
+	return base64.StdEncoding.EncodeToString(env.buf), nil
+}
+
+// AttachTransactionSignature embeds a 64-byte Ed25519 DecoratedSignature into an unsigned
+// base64 TransactionV1Envelope produced by BuildClaimRefundTx.
+func AttachTransactionSignature(unsignedEnvelopeXDR string, publicKey ed25519.PublicKey, signature []byte) (string, error) {
+	if len(publicKey) != ed25519.PublicKeySize {
+		return "", ErrInvalidSourceAccount
+	}
+	if len(signature) != ed25519.SignatureSize {
+		return "", ErrInvalidSignature
+	}
+
+	decoded, err := decodeInnerEnvelope(unsignedEnvelopeXDR)
+	if err != nil {
+		return "", err
+	}
+	if len(decoded) < 8 {
+		return "", errors.New("tx: inner transaction envelope is truncated")
+	}
+	if sigCount := int32(binary.BigEndian.Uint32(decoded[len(decoded)-4:])); sigCount != 0 {
+		return "", fmt.Errorf("tx: expected unsigned envelope with 0 signatures, got %d", sigCount)
+	}
+
+	var signed xdrEncoder
+	signed.fixed(decoded[:len(decoded)-4])
+	signed.int32(1)
+	signed.fixed(publicKey[ed25519.PublicKeySize-4:])
+	signed.opaque(signature)
+
+	return base64.StdEncoding.EncodeToString(signed.buf), nil
+}
 
 // UnsignedFeeBump is a fee bump transaction body plus the hash that the fee
 // source must sign. The body is kept as raw XDR so the same bytes are hashed
@@ -209,9 +404,38 @@ func (e *xdrEncoder) int32(v int32) {
 	e.buf = binary.BigEndian.AppendUint32(e.buf, uint32(v))
 }
 
+// uint32 appends an XDR unsigned int.
+func (e *xdrEncoder) uint32(v uint32) {
+	e.buf = binary.BigEndian.AppendUint32(e.buf, v)
+}
+
 // int64 appends an XDR hyper.
 func (e *xdrEncoder) int64(v int64) {
 	e.buf = binary.BigEndian.AppendUint64(e.buf, uint64(v))
+}
+
+// uint64 appends an XDR unsigned hyper.
+func (e *xdrEncoder) uint64(v uint64) {
+	e.buf = binary.BigEndian.AppendUint64(e.buf, v)
+}
+
+// str appends an XDR ASCII/UTF-8 string (length-prefixed and 4-byte padded).
+func (e *xdrEncoder) str(s string) {
+	e.opaque([]byte(s))
+}
+
+// scValU64 appends an SCVal::SCV_U64 element.
+func (e *xdrEncoder) scValU64(v uint64) {
+	e.int32(scValU64)
+	e.uint64(v)
+}
+
+// scValAccountAddress appends an SCVal::SCV_ADDRESS for an Ed25519 account address.
+func (e *xdrEncoder) scValAccountAddress(pubKey [32]byte) {
+	e.int32(scValAddress)
+	e.int32(scAddressTypeAccount)
+	e.int32(keyTypeEd25519)
+	e.fixed(pubKey[:])
 }
 
 // fixed appends fixed-length opaque data without a length prefix.

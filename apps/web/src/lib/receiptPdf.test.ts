@@ -1,10 +1,16 @@
 import assert from "node:assert";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import {
   RECEIPT_BRAND,
   RECEIPT_DISCLAIMER,
+  ReceiptPDF,
   buildReceiptPdf,
   formatReceiptTimestamp,
+  isStellarAddress,
   receiptFileName,
   validateReceipt,
   wrapText,
@@ -152,4 +158,81 @@ describe("ReceiptPDF helpers", () => {
       "2026-01-02 03:04:05 UTC"
     );
   });
+
+  test("splits overlong unbroken Stellar G... and C... addresses in wrapText", () => {
+    const gAddr = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    const cAddr = "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
+    const gLines = wrapText(gAddr, 28);
+    const cLines = wrapText(cAddr, 20);
+
+    assert.deepStrictEqual(gLines, [gAddr.slice(0, 28), gAddr.slice(28)]);
+    assert.ok(gLines.every((line) => line.length <= 28));
+    assert.strictEqual(cLines.join(""), cAddr);
+    assert.ok(cLines.every((line) => line.length <= 20));
+  });
+
+  test("identifies 56-character Stellar G... and C... StrKey addresses", () => {
+    assert.strictEqual(
+      isStellarAddress("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+      true
+    );
+    assert.strictEqual(
+      isStellarAddress("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT"),
+      true
+    );
+    assert.strictEqual(isStellarAddress("anchor-ngn-001"), false);
+    assert.strictEqual(isStellarAddress("GSHORT"), false);
+  });
+});
+
+describe("ReceiptPDF overflow and A4 print layout", () => {
+  const CONTRACT_MOCK: ReceiptTransaction = {
+    ...MOCK,
+    payer: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    beneficiary: "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT",
+  };
+
+  test("renders ReceiptPDF with break-all, font-mono, and min-w-0 for G... and C... addresses", () => {
+    const html = renderToStaticMarkup(React.createElement(ReceiptPDF, { transaction: CONTRACT_MOCK }));
+    assert.ok(html.includes("receipt-pdf"));
+    assert.ok(html.includes("min-w-0"));
+    assert.ok(html.includes("font-mono"));
+    assert.ok(html.includes("break-all"));
+    assert.ok(html.includes('data-stellar-address="true"'));
+    assert.ok(html.includes(CONTRACT_MOCK.payer));
+    assert.ok(html.includes(CONTRACT_MOCK.beneficiary));
+  });
+
+  test("PDF stream scales down long identifiers and wraps tokens beyond the line budget", () => {
+    const veryLongToken = "C".repeat(120);
+    const text = pdfText(buildReceiptPdf({ ...CONTRACT_MOCK, anchorId: veryLongToken }));
+    assert.ok(text.includes(`/F1 9 Tf`), "long identifiers use compact 9pt font for A4 margin fit");
+    assert.ok(text.includes("C".repeat(72)));
+    assert.ok(text.includes("C".repeat(48)));
+  });
+
+  test("print.css constrains receipt grids and Stellar addresses within A4 printable width", () => {
+    const css = readFileSync(
+      resolve(process.cwd(), "src/app/escrow/[id]/print.css"),
+      "utf8"
+    );
+    assert.ok(css.includes("size: A4 portrait"), "declares A4 portrait page size");
+    assert.ok(css.includes("word-break: break-all"), "forces wrapping on unbroken addresses");
+    assert.ok(css.includes("overflow-wrap: anywhere"), "prevents horizontal clipping");
+    assert.ok(css.includes("min-width: 0"), "prevents CSS grid tracks from overflowing A4 width");
+    assert.ok(css.includes("[data-stellar-address]"), "styles Stellar addresses explicitly for print");
+  });
+});
+
+test("live state exports without claiming settlement or inventing transaction fields", () => {
+  const state: ReceiptTransaction = { ...MOCK, transactionHash: "", timestamp: "", anchorId: "",
+    escrowId: "42", network: "Testnet", token: "XLM", snapshot: { status: "Funded", contractId: "C123" } };
+  const text = new TextDecoder().decode(buildReceiptPdf(state));
+  assert.match(text, /Escrow state snapshot/);
+  assert.match(text, /Funded/);
+  assert.match(text, /C123/);
+  assert.doesNotMatch(text, /Escrow Settlement Receipt|SETTLED AT|TRANSACTION HASH/);
+  assert.strictEqual(receiptFileName(state), "soroban-anchor-state-42.pdf");
+  assert.throws(() => buildReceiptPdf({ ...state, escrowId: "" }));
+  assert.throws(() => buildReceiptPdf({ ...state, snapshot: undefined }));
 });

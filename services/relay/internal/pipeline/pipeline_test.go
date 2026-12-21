@@ -193,6 +193,126 @@ func TestWorkerIndexDeterminism(t *testing.T) {
 	}
 }
 
+// TestPipelineSubmitAfterStopReturnsFalse verifies Submit returns false cleanly
+// after Stop without blocking or panicking, and Stop is idempotent.
+func TestPipelineSubmitAfterStopReturnsFalse(t *testing.T) {
+	t.Parallel()
+
+	p := pipeline.New(
+		pipeline.Config{NumWorkers: 2, ChannelBuffer: 4},
+		func(_ context.Context, _ store.OutboxEvent) error { return nil },
+		nil,
+	)
+	ctx := context.Background()
+	p.Start(ctx)
+	p.Stop()
+	p.Stop() // idempotent second stop
+
+	for i := 0; i < 10; i++ {
+		if ok := p.Submit(ctx, fmt.Sprintf("esc-%d", i), makeEvent(fmt.Sprintf("ev-after-%d", i), "esc")); ok {
+			t.Fatalf("expected Submit after Stop to return false")
+		}
+	}
+}
+
+// TestPipelineBlockedSubmitUnblocksOnStop verifies that a Submit blocked on a full
+// worker channel unblocks immediately and returns false when Stop is called.
+func TestPipelineBlockedSubmitUnblocksOnStop(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	p := pipeline.New(
+		pipeline.Config{NumWorkers: 1, ChannelBuffer: 1},
+		func(_ context.Context, _ store.OutboxEvent) error {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+			return nil
+		},
+		nil,
+	)
+	ctx := context.Background()
+	p.Start(ctx)
+
+	if !p.Submit(ctx, "esc-1", makeEvent("ev-1", "esc-1")) {
+		t.Fatal("first Submit should succeed")
+	}
+	<-started
+	if !p.Submit(ctx, "esc-1", makeEvent("ev-2", "esc-1")) {
+		t.Fatal("second Submit (buffer=1) should succeed")
+	}
+
+	submitDone := make(chan bool, 1)
+	go func() {
+		submitDone <- p.Submit(ctx, "esc-1", makeEvent("ev-3", "esc-1"))
+	}()
+
+	// Give the goroutine a brief moment to block on the full channel, then stop.
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	p.Stop()
+
+	select {
+	case ok := <-submitDone:
+		if ok {
+			t.Fatal("expected blocked Submit interrupted by Stop to return false")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Submit did not unblock on Stop")
+	}
+}
+
+// TestPipelineConcurrentSubmitAndStop hammers Submit across many goroutines while
+// Stop is invoked concurrently to verify race-free, panic-free shutdown.
+func TestPipelineConcurrentSubmitAndStop(t *testing.T) {
+	t.Parallel()
+
+	var processed atomic.Int64
+	p := pipeline.New(
+		pipeline.Config{NumWorkers: 4, ChannelBuffer: 8},
+		func(_ context.Context, _ store.OutboxEvent) error {
+			processed.Add(1)
+			return nil
+		},
+		nil,
+	)
+	ctx := context.Background()
+	p.Start(ctx)
+
+	const submitters = 24
+	const perSubmitter = 100
+	var accepted atomic.Int64
+	var wg sync.WaitGroup
+
+	for s := 0; s < submitters; s++ {
+		wg.Add(1)
+		go func(sid int) {
+			defer wg.Done()
+			for i := 0; i < perSubmitter; i++ {
+				esc := fmt.Sprintf("esc-%d", (sid+i)%8)
+				if p.Submit(ctx, esc, makeEvent(fmt.Sprintf("ev-%d-%d", sid, i), esc)) {
+					accepted.Add(1)
+				}
+			}
+		}(s)
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	p.Stop()
+	wg.Wait()
+
+	if processed.Load() != accepted.Load() {
+		t.Fatalf("accepted=%d processed=%d mismatch after Stop", accepted.Load(), processed.Load())
+	}
+	if p.Submit(ctx, "esc-post", makeEvent("ev-post", "esc-post")) {
+		t.Fatal("expected post-Stop Submit to return false")
+	}
+}
+
 // BenchmarkPipelineThroughput measures sustained events/second.
 // The requirement is ≥ 500 events/sec; on any modern host this should achieve
 // tens of thousands, so the assertion is a correctness floor, not a cap.

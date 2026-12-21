@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef, useCallback } from "react";
+import dynamic from "next/dynamic";
 import {
   isConnected,
   requestAccess,
@@ -25,6 +26,8 @@ import {
   Coins,
   History,
   Table,
+  LayoutDashboard,
+  PlusCircle,
 } from "lucide-react";
 import { SorobanAnchorLogo } from "@/components/Logo";
 import { EscrowTable } from "@/components/EscrowTable";
@@ -38,9 +41,26 @@ import {
   CardContent,
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { DesktopNav, MobileNav } from "@/components/MobileNav";
-import { PaymentQR } from "@/components/PaymentQR";
+import { DesktopNav, MobileNav, type NavItem } from "@/components/MobileNav";
+import {
+  LanguageSelector,
+  useTranslation,
+} from "@/components/LanguageSelector";
 import { handleHorizontalButtonKeyDown } from "@/lib/a11y";
+
+const PaymentQR = dynamic(() => import("@/components/PaymentQR"), {
+  ssr: false,
+  loading: () => (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="payment-qr-loading"
+      className="rounded-2xl border border-border bg-card p-4 text-xs text-muted-foreground animate-pulse"
+    >
+      Loading payment QR code...
+    </div>
+  ),
+});
 import {
   SimulationModal,
   runPreflightSimulation,
@@ -116,6 +136,32 @@ const SAMPLE_ESCROWS: EscrowRow[] = [
 
 export default function HomePage() {
   const config = getAppConfig();
+  const { t } = useTranslation();
+  // Nav labels are passed in rather than taken from MobileNav's English
+  // defaults, so the header follows the active locale.
+  const navItems: NavItem[] = React.useMemo(
+    () => [
+      {
+        href: "/",
+        label: t("nav.dashboard"),
+        description: t("nav.dashboardDescription"),
+        icon: LayoutDashboard,
+      },
+      {
+        href: "/create",
+        label: t("nav.create"),
+        description: t("nav.createDescription"),
+        icon: PlusCircle,
+      },
+      {
+        href: "/disputes",
+        label: t("nav.disputes"),
+        description: t("nav.disputesDescription"),
+        icon: Scale,
+      },
+    ],
+    [t]
+  );
   const [activeTab, setActiveTab] = useState<"create" | "manage">("create");
   const [walletAddress, setWalletAddress] = useState<string>("");
   const [loading, setLoading] = useState(false);
@@ -427,16 +473,19 @@ export default function HomePage() {
       <header className="border-b border-border/80 bg-card/60 backdrop-blur-md sticky top-0 z-50">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-20 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <MobileNav brand={<SorobanAnchorLogo size={32} />} />
+            <MobileNav brand={<SorobanAnchorLogo size={32} />} items={navItems} />
             <SorobanAnchorLogo size={42} />
           </div>
 
-          <DesktopNav />
+          <DesktopNav items={navItems} />
 
           <div className="flex items-center gap-4">
+            <LanguageSelector />
             {walletAddress ? (
               <div
-                aria-label={`Connected wallet ${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`}
+                aria-label={t("wallet.connected", {
+                  address: `${walletAddress.slice(0, 6)}...${walletAddress.slice(-4)}`,
+                })}
                 className="flex items-center gap-2 bg-input border border-border px-4 py-2 rounded-xl text-xs font-mono text-primary"
               >
                 <span className="w-2 h-2 rounded-full bg-primary animate-pulse" aria-hidden="true" />
@@ -447,7 +496,7 @@ export default function HomePage() {
             ) : (
               <Button type="button" onClick={handleConnectWallet} disabled={loading}>
                 <Wallet className="w-4 h-4 mr-2" aria-hidden="true" />
-                <span>{loading ? "Connecting..." : "Connect Freighter"}</span>
+                <span>{loading ? t("wallet.connecting") : t("wallet.connect")}</span>
               </Button>
             )}
           </div>
@@ -462,25 +511,27 @@ export default function HomePage() {
             <div>
               <div className="flex flex-wrap items-center gap-2 mb-2">
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide bg-primary/10 text-brand-gate border border-primary/20 uppercase font-mono">
-                  Stellar Testnet
+                  {t("dashboard.network")}
                 </span>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold tracking-wide bg-secondary text-secondary-foreground border border-border font-mono">
-                  Contract Fee: 200 BPS (2.0%)
+                  {t("dashboard.contractFee", { bps: 200, percent: "2.0" })}
                 </span>
               </div>
               <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
-                Soroban Anchor Gate & Escrow Bridge
+                {t("dashboard.heading")}
               </h1>
               <p className="text-sm text-muted-foreground mt-1">
-                Create &bull; Manage &bull; Track &bull; Settle Escrows on Stellar
+                {t("dashboard.tagline")}
               </p>
               <p className="text-xs text-muted-foreground/80 mt-2">
-                Authoritative Contract:{" "}
+                {t("dashboard.authoritativeContract")}{" "}
                 <a
                   href={`https://stellar.expert/explorer/testnet/contract/${config.contractId}`}
                   target="_blank"
                   rel="noreferrer"
-                  aria-label={`View authoritative contract ${config.contractId.slice(0, 16)}...${config.contractId.slice(-8)} on Stellar Expert (opens in new tab)`}
+                  aria-label={t("dashboard.contractLinkLabel", {
+                    contractId: `${config.contractId.slice(0, 16)}...${config.contractId.slice(-8)}`,
+                  })}
                   className="font-mono text-brand-gate hover:underline inline-flex items-center gap-1"
                 >
                   {config.contractId.slice(0, 16)}...{config.contractId.slice(-8)}
@@ -491,23 +542,23 @@ export default function HomePage() {
 
             <div className="hidden lg:flex items-center gap-6 text-xs text-muted-foreground border-l border-border/60 pl-6">
               <div>
-                <div className="font-semibold text-foreground">Freighter Wallet</div>
-                <div className="text-[10px] text-brand-gate uppercase tracking-wider font-mono">Verified Onchain</div>
+                <div className="font-semibold text-foreground">{t("dashboard.highlights.walletTitle")}</div>
+                <div className="text-[10px] text-brand-gate uppercase tracking-wider font-mono">{t("dashboard.highlights.walletSubtitle")}</div>
               </div>
               <div>
-                <div className="font-semibold text-foreground">Escrow Management</div>
-                <div className="text-[10px] text-muted-foreground uppercase tracking-wider font-mono">Simple & Secure</div>
+                <div className="font-semibold text-foreground">{t("dashboard.highlights.escrowTitle")}</div>
+                <div className="text-[10px] text-muted-foreground uppercase tracking-wider font-mono">{t("dashboard.highlights.escrowSubtitle")}</div>
               </div>
               <div>
-                <div className="font-semibold text-foreground">Onchain Transparency</div>
-                <div className="text-[10px] text-brand-gate uppercase tracking-wider font-mono">Real-Time Data</div>
+                <div className="font-semibold text-foreground">{t("dashboard.highlights.transparencyTitle")}</div>
+                <div className="text-[10px] text-brand-gate uppercase tracking-wider font-mono">{t("dashboard.highlights.transparencySubtitle")}</div>
               </div>
             </div>
           </div>
         </div>
 
         {/* Navigation Tabs */}
-        <div role="region" aria-label="Escrow workspace mode" className="flex border-b border-border overflow-x-auto overscroll-x-contain">
+        <div role="region" aria-label={t("dashboard.tabs.regionLabel")} className="flex border-b border-border overflow-x-auto overscroll-x-contain">
           <button
             id="escrow-tab-create"
             type="button"
@@ -522,7 +573,7 @@ export default function HomePage() {
             }`}
           >
             <Lock className="w-4 h-4" aria-hidden="true" />
-            <span>Deposit Milestone Escrow</span>
+            <span>{t("dashboard.tabs.create")}</span>
           </button>
           <button
             id="escrow-tab-manage"
@@ -538,7 +589,7 @@ export default function HomePage() {
             }`}
           >
             <History className="w-4 h-4" aria-hidden="true" />
-            <span>Manage Escrow (Release / Refund / Dispute)</span>
+            <span>{t("dashboard.tabs.manage")}</span>
           </button>
         </div>
 

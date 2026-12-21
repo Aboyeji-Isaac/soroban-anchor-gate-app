@@ -50,4 +50,23 @@ pub enum EscrowError {
     InsufficientStake = 36,
     StakeCooldownNotMet = 37,
     NoStakeFound = 38,
+    // Error telemetry refinements (Issue 27): disambiguate overloaded codes
+    /// The same escrow ID appears more than once in a batch request.
+    DuplicateEscrowId = 39,
+    /// The rate oracle returned a zero or negative execution rate.
+    InvalidOracleRate = 40,
+    /// A committed FX rate was supplied but is zero or negative.
+    InvalidCommittedRate = 41,
+    /// A required address argument is the all-zero placeholder address.
+    ZeroAddress = 42,
+    /// The new beneficiary is identical to the current beneficiary.
+    BeneficiaryUnchanged = 43,
+    /// A payment stream was created with a non-positive rate or zero duration.
+    InvalidStreamParams = 44,
+    /// The payment stream has already been terminated.
+    StreamTerminated = 45,
+    /// An unlock-time extension of zero seconds was requested.
+    InvalidExtension = 46,
+    /// An internal storage collection was read out of bounds, indicating corrupted state.
+    StorageCorrupted = 47,
 }

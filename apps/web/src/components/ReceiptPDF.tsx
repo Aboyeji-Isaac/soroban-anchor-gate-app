@@ -26,6 +26,8 @@ const TOP_Y = PAGE_HEIGHT - 60;
 const BOTTOM_Y = 60;
 
 export interface ReceiptTransaction {
+  /** A get_escrow read proves state only. Never present it as a settlement. */
+  snapshot?: { status: "Funded" | "Disputed" | "Refunded" | "Disbursed"; contractId: string };
   /** Stellar transaction hash of the escrow settlement. */
   transactionHash: string;
   /** ISO timestamp (or Date) of the ledger close. */
@@ -56,29 +58,54 @@ export function formatReceiptTimestamp(value: ReceiptTransaction["timestamp"]): 
 
 export function validateReceipt(transaction: Partial<ReceiptTransaction>): string[] {
   const errors: string[] = [];
-  if (!transaction.transactionHash?.trim()) errors.push("transaction hash is required");
+  if (transaction.snapshot) {
+    if (!transaction.escrowId?.trim() || !transaction.snapshot.contractId.trim() ||
+        !transaction.network?.trim() || !transaction.token?.trim() ||
+        !["Funded", "Disputed", "Refunded", "Disbursed"].includes(transaction.snapshot.status)) {
+      errors.push("escrow snapshot is incomplete");
+    }
+  }
+  if (!transaction.snapshot && !transaction.transactionHash?.trim()) errors.push("transaction hash is required");
   if (!transaction.payer?.trim()) errors.push("payer address is required");
   if (!transaction.beneficiary?.trim()) errors.push("beneficiary address is required");
-  if (!transaction.anchorId?.trim()) errors.push("anchor id is required");
+  if (!transaction.snapshot && !transaction.anchorId?.trim()) errors.push("anchor id is required");
   if (!transaction.amount?.trim()) errors.push("amount is required");
-  if (!formatReceiptTimestamp(transaction.timestamp ?? "")) {
+  if (!transaction.snapshot && !formatReceiptTimestamp(transaction.timestamp ?? "")) {
     errors.push("a valid timestamp is required");
   }
   return errors;
 }
 
 export function receiptFileName(transaction: ReceiptTransaction): string {
+  if (transaction.snapshot) return `soroban-anchor-state-${transaction.escrowId}.pdf`;
   const hash = (transaction.transactionHash || "").slice(0, 12) || "escrow";
   return `soroban-anchor-receipt-${hash}.pdf`;
 }
 
-/** Wraps text into lines of at most `maxChars` characters. */
+/** Wraps text into lines of at most `maxChars` characters, splitting overlong tokens cleanly. */
 export function wrapText(text: string, maxChars: number): string[] {
   const words = text.split(/\s+/).filter(Boolean);
+  if (maxChars <= 0) return words;
   const lines: string[] = [];
   let current = "";
 
   for (const word of words) {
+    if (word.length > maxChars) {
+      if (current) {
+        lines.push(current);
+        current = "";
+      }
+      for (let i = 0; i < word.length; i += maxChars) {
+        const chunk = word.slice(i, i + maxChars);
+        if (chunk.length === maxChars) {
+          lines.push(chunk);
+        } else {
+          current = chunk;
+        }
+      }
+      continue;
+    }
+
     const candidate = current ? `${current} ${word}` : word;
     if (candidate.length <= maxChars) {
       current = candidate;
@@ -89,6 +116,11 @@ export function wrapText(text: string, maxChars: number): string[] {
   }
   if (current) lines.push(current);
   return lines;
+}
+
+/** Returns true for 56-character Stellar StrKey public (`G...`) or contract (`C...`) addresses. */
+export function isStellarAddress(value: string): boolean {
+  return /^[GC][A-Z2-7]{55}$/.test(value.trim());
 }
 
 interface PdfLine {
@@ -107,19 +139,34 @@ function escapePdfText(text: string): string {
     .replace(/\)/g, "\\)");
 }
 
+function documentTitle(transaction: ReceiptTransaction) {
+  return transaction.snapshot ? "Escrow state snapshot" : RECEIPT_SUBTITLE;
+}
+
+function evidence(transaction: ReceiptTransaction): Array<[string, string]> {
+  if (transaction.snapshot) return [
+    ["Status", transaction.snapshot.status],
+    ["Contract", transaction.snapshot.contractId],
+    ["Evidence", "Live escrow state only. No settlement proof."],
+  ];
+  return [
+    ["Transaction hash", transaction.transactionHash],
+    ["Settled at", formatReceiptTimestamp(transaction.timestamp)],
+    ["Anchor id", transaction.anchorId],
+  ];
+}
+
 function receiptLines(transaction: ReceiptTransaction): PdfLine[] {
   const lines: PdfLine[] = [
     { text: RECEIPT_BRAND, size: 20, bold: true, gapBefore: 0 },
-    { text: RECEIPT_SUBTITLE, size: 12, bold: false, gapBefore: 6 },
+    { text: documentTitle(transaction), size: 12, bold: false, gapBefore: 6 },
     { text: "-".repeat(62), size: 9, bold: false, gapBefore: 14 },
   ];
 
   const rows: Array<[string, string]> = [
-    ["Transaction hash", transaction.transactionHash],
-    ["Settled at", formatReceiptTimestamp(transaction.timestamp)],
+    ...evidence(transaction),
     ["Payer", transaction.payer],
     ["Beneficiary", transaction.beneficiary],
-    ["Anchor id", transaction.anchorId],
     ["Network", transaction.network ?? "Stellar"],
     ["Asset", transaction.token ?? "XLM"],
     ["Amount", `${transaction.amount} ${transaction.token ?? "XLM"}`.trim()],
@@ -134,8 +181,11 @@ function receiptLines(transaction: ReceiptTransaction): PdfLine[] {
 
   for (const [label, value] of rows) {
     lines.push({ text: label.toUpperCase(), size: 8, bold: true, gapBefore: 12 });
-    for (const chunk of wrapText(value, 92)) {
-      lines.push({ text: chunk, size: 10, bold: false, gapBefore: 2 });
+    const isLongIdentifier = isStellarAddress(value) || value.length >= 48;
+    const fontSize = isLongIdentifier ? 9 : 10;
+    const maxChars = isLongIdentifier ? 72 : 84;
+    for (const chunk of wrapText(value, maxChars)) {
+      lines.push({ text: chunk, size: fontSize, bold: false, gapBefore: 2 });
     }
   }
 
@@ -192,7 +242,7 @@ export function buildReceiptPdf(transaction: ReceiptTransaction): Uint8Array {
   addObject(6, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>");
   addObject(
     7,
-    `<< /Title (${escapePdfText(`${RECEIPT_BRAND} ${RECEIPT_SUBTITLE}`)}) ` +
+    `<< /Title (${escapePdfText(`${RECEIPT_BRAND} ${documentTitle(transaction)}`)}) ` +
       `/Author (${escapePdfText(RECEIPT_BRAND)}) /Producer (${escapePdfText(
         RECEIPT_BRAND
       )}) >>`
@@ -247,31 +297,39 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
   const missing = validateReceipt(transaction);
 
   return (
-    <Card className={className}>
+    <Card className={["receipt-pdf max-w-full overflow-hidden", className].filter(Boolean).join(" ")}>
       <CardHeader>
         <div className="flex items-center gap-2">
-          <FileText className="w-4 h-4 text-primary" />
-          <CardTitle>{RECEIPT_SUBTITLE}</CardTitle>
+          <FileText className="w-4 h-4 shrink-0 text-primary" />
+          <CardTitle>{documentTitle(transaction)}</CardTitle>
         </div>
         <CardDescription>
-          Download a PDF invoice with the settlement details and transaction proof.
+          {transaction.snapshot ? "Download the current on-chain record. Settlement details are unavailable." :
+            "Download a PDF invoice with the settlement details and transaction proof."}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
         <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs font-mono">
           {[
-            ["Transaction hash", transaction.transactionHash],
-            ["Settled at", formatReceiptTimestamp(transaction.timestamp)],
+            ...evidence(transaction),
             ["Payer", transaction.payer],
             ["Beneficiary", transaction.beneficiary],
-            ["Anchor id", transaction.anchorId],
             ["Amount", `${transaction.amount} ${transaction.token ?? "XLM"}`.trim()],
-          ].map(([label, value]) => (
-            <div key={label} className="rounded-xl border border-border p-3">
-              <dt className="text-muted-foreground uppercase">{label}</dt>
-              <dd className="break-all">{value}</dd>
-            </div>
-          ))}
+          ].map(([label, value]) => {
+            const stellarAddress = isStellarAddress(value);
+            return (
+              <div key={label} className="min-w-0 rounded-xl border border-border p-3">
+                <dt className="text-muted-foreground uppercase">{label}</dt>
+                <dd
+                  data-stellar-address={stellarAddress ? "true" : undefined}
+                  title={stellarAddress ? value : undefined}
+                  className="font-mono break-all [overflow-wrap:anywhere]"
+                >
+                  {value}
+                </dd>
+              </div>
+            );
+          })}
         </dl>
         <p className="text-[11px] leading-relaxed text-muted-foreground">
           {RECEIPT_DISCLAIMER}
@@ -282,9 +340,11 @@ export function ReceiptPDF({ transaction, className }: ReceiptPDFProps) {
           disabled={missing.length > 0}
           className="text-xs"
         >
-          <Download className="w-3 h-3 mr-1" /> Download PDF receipt
+          <Download className="w-3 h-3 mr-1" /> {transaction.snapshot ? "Download escrow snapshot" : "Download PDF receipt"}
         </Button>
       </CardContent>
     </Card>
   );
 }
+
+export default ReceiptPDF;

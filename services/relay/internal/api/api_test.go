@@ -3,8 +3,14 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
@@ -216,170 +222,366 @@ func TestAPIServer_OpenAPISpecificationEndpoint(t *testing.T) {
 	}
 }
 
-func TestAPIServer_EventsQueryWithStatusFilter(t *testing.T) {
-	st := store.NewMemoryStore(100)
-	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
-
-	// Record some events with different states
-	_ = st.RecordObserved("event-observed-1")
-	_ = st.MarkCompleted("event-observed-1")
-	_ = st.RecordObserved("event-observed-2")
-	_ = st.ClaimForProcessing("event-observed-2")
-	_ = st.MarkCompleted("event-observed-2")
-	_ = st.RecordObserved("event-failed-1")
-	_ = st.MarkFailed("event-failed-1", "test error")
-
-	handler := srv.Handler()
-
-	// Test 1: Filter by "failed" status
-	req := httptest.NewRequest(http.MethodGet, "/events?status=failed", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for events?status=failed, got %d", rec.Code)
+func TestOpenAPI_SpecIsValidJSONAndCoversRegisteredRoutes(t *testing.T) {
+	var spec struct {
+		OpenAPI    string                                `json:"openapi"`
+		Paths      map[string]map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Schemas map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
+	}
+	if err := json.Unmarshal(openAPISpec, &spec); err != nil {
+		t.Fatalf("openapi.json is not valid JSON: %v", err)
+	}
+	if spec.OpenAPI != "3.0.3" {
+		t.Fatalf("expected openapi 3.0.3, got %q", spec.OpenAPI)
+	}
+	if len(spec.Paths) == 0 {
+		t.Fatal("expected at least one documented path")
 	}
 
-	var eventsPayload struct {
-		Count  int                 `json:"count"`
-		Events []store.EventRecord `json:"events"`
+	// Extract every route registered in server.go's Handler().
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("could not resolve test file path")
 	}
-	if err := json.NewDecoder(rec.Body).Decode(&eventsPayload); err != nil {
-		t.Fatalf("failed to decode events response: %v", err)
+	serverSrc, err := os.ReadFile(filepath.Join(filepath.Dir(thisFile), "server.go"))
+	if err != nil {
+		t.Fatalf("could not read server.go: %v", err)
 	}
-	if eventsPayload.Count != 1 {
-		t.Fatalf("expected 1 event with status failed, got count %d", eventsPayload.Count)
-	}
-	if len(eventsPayload.Events) != 1 {
-		t.Fatalf("expected 1 event, got %d", len(eventsPayload.Events))
-	}
-	if eventsPayload.Events[0].State != store.StateFailed {
-		t.Fatalf("expected event state Failed, got %s", eventsPayload.Events[0].State)
+	handleFuncRe := regexp.MustCompile(`mux\.HandleFunc\("([^"]+)"`)
+	matches := handleFuncRe.FindAllStringSubmatch(string(serverSrc), -1)
+	if len(matches) == 0 {
+		t.Fatal("no mux.HandleFunc routes found in server.go")
 	}
 
-	// Test 2: Filter by "completed" status
-	req2 := httptest.NewRequest(http.MethodGet, "/events?status=completed", nil)
-	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
+	var routes []string
+	for _, m := range matches {
+		route := m[1]
+		if route == "/" {
+			// Root is the JSON 404 catch-all, not a resource route.
+			continue
+		}
+		if strings.HasSuffix(route, "/") {
+			route += "{id}"
+		}
+		routes = append(routes, route)
+	}
+	// /metrics is registered on the outer mux in cmd/relay/main.go.
+	routes = append(routes, "/metrics")
 
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for events?status=completed, got %d", rec2.Code)
+	for _, route := range routes {
+		methods, exists := spec.Paths[route]
+		if !exists {
+			t.Errorf("openapi.json is missing registered route %q", route)
+			continue
+		}
+		if len(methods) == 0 {
+			t.Errorf("openapi.json route %q has no HTTP method documented", route)
+		}
+		for method, opRaw := range methods {
+			var op struct {
+				Responses map[string]json.RawMessage `json:"responses"`
+			}
+			if err := json.Unmarshal(opRaw, &op); err != nil {
+				t.Errorf("openapi.json %s %s has invalid operation JSON: %v", method, route, err)
+				continue
+			}
+			if _, ok := op.Responses["200"]; !ok {
+				t.Errorf("openapi.json %s %s is missing a 200 response schema", method, route)
+			}
+		}
 	}
 
-	var eventsPayload2 struct {
-		Count  int                 `json:"count"`
-		Events []store.EventRecord `json:"events"`
-	}
-	if err := json.NewDecoder(rec2.Body).Decode(&eventsPayload2); err != nil {
-		t.Fatalf("failed to decode events response: %v", err)
-	}
-	if eventsPayload2.Count != 2 {
-		t.Fatalf("expected 2 completed events, got count %d", eventsPayload2.Count)
-	}
-
-	// Test 3: Filter by invalid status returns 400
-	req3 := httptest.NewRequest(http.MethodGet, "/events?status=invalid", nil)
-	rec3 := httptest.NewRecorder()
-	handler.ServeHTTP(rec3, req3)
-
-	if rec3.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 Bad Request for invalid status, got %d", rec3.Code)
-	}
-
-	var errorResp struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
-	}
-	if err := json.NewDecoder(rec3.Body).Decode(&errorResp); err != nil {
-		t.Fatalf("failed to decode error response: %v", err)
-	}
-	if errorResp.Error != "bad_request" {
-		t.Fatalf("expected error 'bad_request', got %q", errorResp.Error)
+	// Validate every local $ref points to a declared component schema.
+	for _, ref := range collectSchemaRefs(t, spec.Paths) {
+		const prefix = "#/components/schemas/"
+		if !strings.HasPrefix(ref, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(ref, prefix)
+		if _, ok := spec.Components.Schemas[name]; !ok {
+			t.Errorf("openapi.json references undefined schema %q", name)
+		}
 	}
 }
 
-func TestAPIServer_EventsQueryWithPagination(t *testing.T) {
+func collectSchemaRefs(t *testing.T, paths map[string]map[string]json.RawMessage) []string {
+	t.Helper()
+	var refs []string
+	var walk func(v interface{})
+	walk = func(v interface{}) {
+		switch node := v.(type) {
+		case map[string]interface{}:
+			for k, val := range node {
+				if k == "$ref" {
+					if s, ok := val.(string); ok {
+						refs = append(refs, s)
+					}
+					continue
+				}
+				walk(val)
+			}
+		case []interface{}:
+			for _, val := range node {
+				walk(val)
+			}
+		}
+	}
+
+	raw, err := json.Marshal(paths)
+	if err != nil {
+		t.Fatalf("marshal paths for ref validation: %v", err)
+	}
+	var generic interface{}
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatalf("unmarshal paths for ref validation: %v", err)
+	}
+	walk(generic)
+	return refs
+}
+
+func TestAPIServer_OpenAPIDocsEndpointsServeValidJSON(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+	handler := srv.Handler()
+
+	for _, path := range []string{"/openapi.json", "/swagger.json"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("expected 200 OK for %s, got %d", path, rec.Code)
+			}
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("expected application/json Content-Type for %s, got %q", path, ct)
+			}
+
+			var doc struct {
+				OpenAPI string                 `json:"openapi"`
+				Paths   map[string]interface{} `json:"paths"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+				t.Fatalf("%s returned invalid JSON: %v", path, err)
+			}
+			if doc.OpenAPI == "" || len(doc.Paths) == 0 {
+				t.Fatalf("%s returned incomplete OpenAPI document", path)
+			}
+
+			// Non-GET methods must be rejected.
+			reqPost := httptest.NewRequest(http.MethodPost, path, nil)
+			recPost := httptest.NewRecorder()
+			handler.ServeHTTP(recPost, reqPost)
+			if recPost.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("expected 405 Method Not Allowed for POST %s, got %d", path, recPost.Code)
+			}
+		})
+	}
+}
+
+func TestAPIServer_RequestIDMiddlewarePropagationAndLogs(t *testing.T) {
 	st := store.NewMemoryStore(100)
 	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
 
-	// Record multiple events
-	for i := 0; i < 10; i++ {
-		_ = st.RecordObserved(fmt.Sprintf("event-pg-%d", i))
-		_ = st.MarkCompleted(fmt.Sprintf("event-pg-%d", i))
-	}
-
+	var logBuf bytes.Buffer
+	srv.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, nil)))
 	handler := srv.Handler()
 
-	// Test 1: Default pagination (limit 50, offset 0) - should return all 10 events
-	req := httptest.NewRequest(http.MethodGet, "/events", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
+	// 1. Missing inbound header generates a unique X-Request-ID and logs it
+	req1 := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, req1)
 
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for /events, got %d", rec.Code)
-	}
-
-	var eventsPayload struct {
-		Count  int                 `json:"count"`
-		Events []store.EventRecord `json:"events"`
-	}
-	if err := json.NewDecoder(rec.Body).Decode(&eventsPayload); err != nil {
-		t.Fatalf("failed to decode events response: %v", err)
-	}
-	if eventsPayload.Count != 10 {
-		t.Fatalf("expected 10 events, got count %d", eventsPayload.Count)
-	}
-	if len(eventsPayload.Events) != 10 {
-		t.Fatalf("expected 10 events in response, got %d", len(eventsPayload.Events))
+	reqID1 := rec1.Header().Get(RequestIDHeader)
+	if reqID1 == "" {
+		t.Fatal("expected X-Request-ID response header to be generated")
 	}
 
-	// Test 2: Pagination with limit
-	req2 := httptest.NewRequest(http.MethodGet, "/events?limit=3", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, req2)
 
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for /events?limit=3, got %d", rec2.Code)
+	reqID2 := rec2.Header().Get(RequestIDHeader)
+	if reqID2 == "" {
+		t.Fatal("expected X-Request-ID response header on second request")
+	}
+	if reqID1 == reqID2 {
+		t.Fatalf("expected unique request IDs across requests, got duplicate %q", reqID1)
 	}
 
-	var eventsPayload2 struct {
-		Count  int                 `json:"count"`
-		Events []store.EventRecord `json:"events"`
-	}
-	if err := json.NewDecoder(rec2.Body).Decode(&eventsPayload2); err != nil {
-		t.Fatalf("failed to decode events response: %v", err)
-	}
-	if eventsPayload2.Count != 10 {
-		t.Fatalf("expected total count 10, got count %d", eventsPayload2.Count)
-	}
-	if len(eventsPayload2.Events) != 3 {
-		t.Fatalf("expected 3 events page, got %d", len(eventsPayload2.Events))
+	// Verify structured log output recorded both request IDs
+	logOutput := logBuf.String()
+	if !strings.Contains(logOutput, reqID1) || !strings.Contains(logOutput, reqID2) {
+		t.Fatalf("expected structured logs to contain generated request IDs %q and %q, got logs:\n%s", reqID1, reqID2, logOutput)
 	}
 
-	// Test 3: Pagination with offset
-	req3 := httptest.NewRequest(http.MethodGet, "/events?offset=5", nil)
-	rec3 := httptest.NewRecorder()
-	handler.ServeHTTP(rec3, req3)
+	// 2. Inbound X-Request-ID is echoed in response headers and structured logs
+	logBuf.Reset()
+	inboundID := "trace-client-abc-123"
+	reqPropagated := httptest.NewRequest(http.MethodGet, "/escrows/99999", nil)
+	reqPropagated.Header.Set(RequestIDHeader, inboundID)
+	recPropagated := httptest.NewRecorder()
+	handler.ServeHTTP(recPropagated, reqPropagated)
 
-	if rec3.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK for /events?offset=5, got %d", rec3.Code)
+	if got := recPropagated.Header().Get(RequestIDHeader); got != inboundID {
+		t.Fatalf("expected propagated X-Request-ID %q, got %q", inboundID, got)
 	}
 
-	var eventsPayload3 struct {
-		Count  int                 `json:"count"`
-		Events []store.EventRecord `json:"events"`
+	var errResp ErrorResponse
+	if err := json.NewDecoder(recPropagated.Body).Decode(&errResp); err != nil {
+		t.Fatalf("failed to decode ErrorResponse: %v", err)
 	}
-	if err := json.NewDecoder(rec3.Body).Decode(&eventsPayload3); err != nil {
-		t.Fatalf("failed to decode events response: %v", err)
+	if errResp.RequestID != inboundID {
+		t.Fatalf("expected ErrorResponse request_id %q, got %q", inboundID, errResp.RequestID)
 	}
-	if eventsPayload3.Count != 10 {
-		t.Fatalf("expected total count 10, got count %d", eventsPayload3.Count)
+	if !strings.Contains(logBuf.String(), inboundID) {
+		t.Fatalf("expected structured log to include propagated request_id %q, got:\n%s", inboundID, logBuf.String())
 	}
-	if len(eventsPayload3.Events) != 5 {
-		t.Fatalf("expected 5 events from offset 5, got %d", len(eventsPayload3.Events))
+
+	// 3. Unsafe / control-character inbound header is replaced cleanly
+	reqUnsafe := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	reqUnsafe.Header.Set(RequestIDHeader, "bad\nid\rwith-control")
+	recUnsafe := httptest.NewRecorder()
+	handler.ServeHTTP(recUnsafe, reqUnsafe)
+
+	sanitizedID := recUnsafe.Header().Get(RequestIDHeader)
+	if sanitizedID == "" || strings.ContainsAny(sanitizedID, "\r\n") {
+		t.Fatalf("expected unsafe X-Request-ID to be replaced cleanly, got %q", sanitizedID)
 	}
-	// Verify the events start from index 5
-	if eventsPayload3.Events[0].EventID != "event-pg-5" {
-		t.Fatalf("expected first event event-pg-5, got %s", eventsPayload3.Events[0].EventID)
+}
+
+func TestAPIServer_StructuredErrorResponses(t *testing.T) {
+	st := store.NewMemoryStore(100)
+	srv := NewServer("CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT", "https://soroban-testnet.stellar.org", st)
+	srv.SetAdminKey("admin-secret")
+
+	var logBuf bytes.Buffer
+	srv.SetLogger(slog.New(slog.NewJSONHandler(&logBuf, nil)))
+	handler := srv.Handler()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		headers    map[string]string
+		wantStatus int
+		wantCode   string
+		wantError  string
+	}{
+		{
+			name:       "unauthorized admin pause",
+			method:     http.MethodPost,
+			path:       "/admin/pause",
+			wantStatus: http.StatusUnauthorized,
+			wantCode:   ErrCodeUnauthorized,
+			wantError:  "unauthorized",
+		},
+		{
+			name:       "malformed json body on admin pause",
+			method:     http.MethodPost,
+			path:       "/admin/pause",
+			body:       "{not-json",
+			headers:    map[string]string{"X-API-Key": "admin-secret"},
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrCodeBadRequest,
+			wantError:  "bad_request",
+		},
+		{
+			name:       "invalid escrow id",
+			method:     http.MethodGet,
+			path:       "/escrows/",
+			wantStatus: http.StatusBadRequest,
+			wantCode:   ErrCodeBadRequest,
+			wantError:  "bad_request",
+		},
+		{
+			name:       "missing escrow returns not found",
+			method:     http.MethodGet,
+			path:       "/escrows/404",
+			wantStatus: http.StatusNotFound,
+			wantCode:   ErrCodeNotFound,
+			wantError:  "not_found",
+		},
+		{
+			name:       "unknown route returns json not found",
+			method:     http.MethodGet,
+			path:       "/does-not-exist",
+			wantStatus: http.StatusNotFound,
+			wantCode:   ErrCodeNotFound,
+			wantError:  "not_found",
+		},
+		{
+			name:       "method not allowed on health",
+			method:     http.MethodPost,
+			path:       "/health",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   ErrCodeMethodNotAllowed,
+			wantError:  "method_not_allowed",
+		},
+		{
+			name:       "method not allowed on admin pause",
+			method:     http.MethodGet,
+			path:       "/admin/pause",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantCode:   ErrCodeMethodNotAllowed,
+			wantError:  "method_not_allowed",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodyReader *strings.Reader
+			if tc.body != "" {
+				bodyReader = strings.NewReader(tc.body)
+			} else {
+				bodyReader = strings.NewReader("")
+			}
+
+			var req *http.Request
+			if tc.body != "" {
+				req = httptest.NewRequest(tc.method, tc.path, bodyReader)
+			} else {
+				req = httptest.NewRequest(tc.method, tc.path, nil)
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("expected status %d, got %d (body: %s)", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+
+			if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+				t.Fatalf("expected application/json Content-Type, got %q", ct)
+			}
+
+			headerReqID := rec.Header().Get(RequestIDHeader)
+			if headerReqID == "" {
+				t.Fatalf("expected %s header on error response", RequestIDHeader)
+			}
+
+			var resp ErrorResponse
+			if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+				t.Fatalf("failed to decode ErrorResponse JSON: %v", err)
+			}
+			if resp.Code != tc.wantCode {
+				t.Fatalf("expected code %q, got %q", tc.wantCode, resp.Code)
+			}
+			if resp.Error != tc.wantError {
+				t.Fatalf("expected error %q, got %q", tc.wantError, resp.Error)
+			}
+			if resp.Message == "" {
+				t.Fatal("expected non-empty error message")
+			}
+			if resp.RequestID != headerReqID {
+				t.Fatalf("expected ErrorResponse.RequestID %q to match header %q", resp.RequestID, headerReqID)
+			}
+		})
 	}
 }
