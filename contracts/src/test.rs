@@ -3288,12 +3288,12 @@ fn test_stream_accrues_per_second_and_caps_withdrawal_at_end() {
     let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &3, &10);
 
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_001);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
-    assert_eq!(client.stream_withdraw(&stream_id), 0);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 0);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_012);
-    assert_eq!(client.stream_withdraw(&stream_id), 24);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 24);
 
     assert_eq!(token_client.balance(&beneficiary), 30);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -3311,7 +3311,7 @@ fn test_terminating_stream_returns_only_unaccrued_capital() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 2_004);
 
     assert_eq!(client.terminate_stream(&stream_id, &payer), 12);
-    assert_eq!(client.stream_withdraw(&stream_id), 8);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 8);
     assert_eq!(token_client.balance(&payer), 92);
     assert_eq!(token_client.balance(&beneficiary), 8);
     assert_eq!(token_client.balance(&contract_id), 0);
