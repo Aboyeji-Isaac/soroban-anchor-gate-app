@@ -100,6 +100,40 @@ export enum ContractErrorCode {
   HashlockNotSet = 29,
   /** The escrow's secondary beneficiary is not registered. */
   SecondaryBeneficiaryNotFound = 30,
+  /** The supplied KYC signature is invalid. */
+  InvalidKycSignature = 31,
+  /** The KYC attestation has expired. */
+  KycAttestationExpired = 32,
+  /** No KYC attestation has been recorded for the user. */
+  KycNotVerified = 33,
+  /** The cross-currency swap could not be completed. */
+  SwapFailed = 34,
+  /** The swap result fell below the configured slippage limit. */
+  SlippageExceeded = 35,
+  /** The anchor's staked collateral is insufficient. */
+  InsufficientStake = 36,
+  /** The anchor stake cooldown period has not elapsed. */
+  StakeCooldownNotMet = 37,
+  /** No stake record exists for the anchor. */
+  NoStakeFound = 38,
+  /** The same escrow ID appears more than once in a batch request. */
+  DuplicateEscrowId = 39,
+  /** The rate oracle returned a zero or negative execution rate. */
+  InvalidOracleRate = 40,
+  /** A committed FX rate was supplied but is zero or negative. */
+  InvalidCommittedRate = 41,
+  /** A required address argument is the all-zero placeholder address. */
+  ZeroAddress = 42,
+  /** The new beneficiary is identical to the current beneficiary. */
+  BeneficiaryUnchanged = 43,
+  /** A payment stream was created with a non-positive rate or zero duration. */
+  InvalidStreamParams = 44,
+  /** The payment stream has already been terminated. */
+  StreamTerminated = 45,
+  /** An unlock-time extension of zero seconds was requested. */
+  InvalidExtension = 46,
+  /** An internal storage collection was read out of bounds, indicating corrupted state. */
+  StorageCorrupted = 47,
 }
 
 /**
@@ -340,6 +374,125 @@ export const CONTRACT_ERROR_DEFINITIONS: readonly ContractErrorDefinition[] = [
     description: "The escrow's secondary beneficiary is not registered.",
     remediation:
       "Register a secondary beneficiary on the escrow before relying on fallback routing.",
+  },
+  {
+    code: ContractErrorCode.InvalidKycSignature,
+    name: "InvalidKycSignature",
+    description: "The supplied KYC signature is invalid.",
+    remediation:
+      "Verify the oracle private key, profile hash, and attestation timestamp, then resubmit the KYC attestation.",
+  },
+  {
+    code: ContractErrorCode.KycAttestationExpired,
+    name: "KycAttestationExpired",
+    description: "The KYC attestation has expired or is stale.",
+    remediation:
+      "Request a fresh KYC attestation within the 24-hour validity window and retry verification.",
+  },
+  {
+    code: ContractErrorCode.KycNotVerified,
+    name: "KycNotVerified",
+    description: "No KYC attestation has been recorded for the user.",
+    remediation:
+      "Complete KYC verification with a trusted oracle before invoking this operation.",
+  },
+  {
+    code: ContractErrorCode.SwapFailed,
+    name: "SwapFailed",
+    description: "The cross-currency swap could not be completed.",
+    remediation:
+      "Check the swap route, token path, and contract state, then retry the swap.",
+  },
+  {
+    code: ContractErrorCode.SlippageExceeded,
+    name: "SlippageExceeded",
+    description: "The swap result fell below the configured slippage limit.",
+    remediation:
+      "Increase minReturnAmount tolerance or retry when market conditions improve.",
+  },
+  {
+    code: ContractErrorCode.InsufficientStake,
+    name: "InsufficientStake",
+    description: "The anchor's staked collateral is insufficient.",
+    remediation:
+      "Stake additional collateral with anchorStake before retrying the operation.",
+  },
+  {
+    code: ContractErrorCode.StakeCooldownNotMet,
+    name: "StakeCooldownNotMet",
+    description: "The anchor stake cooldown period has not elapsed.",
+    remediation:
+      "Wait for the 14-day cooldown to elapse before unstaking collateral.",
+  },
+  {
+    code: ContractErrorCode.NoStakeFound,
+    name: "NoStakeFound",
+    description: "No stake record exists for the anchor.",
+    remediation:
+      "Stake collateral with anchorStake before attempting to slash or unstake.",
+  },
+  {
+    code: ContractErrorCode.DuplicateEscrowId,
+    name: "DuplicateEscrowId",
+    description: "The same escrow ID appears more than once in a batch request.",
+    remediation:
+      "Remove duplicate escrow IDs from the batch so each escrow is listed once.",
+  },
+  {
+    code: ContractErrorCode.InvalidOracleRate,
+    name: "InvalidOracleRate",
+    description: "The rate oracle returned a zero or negative execution rate.",
+    remediation:
+      "Check the rate oracle feed for the escrow token and retry once it reports a positive rate.",
+  },
+  {
+    code: ContractErrorCode.InvalidCommittedRate,
+    name: "InvalidCommittedRate",
+    description: "A committed FX rate was supplied but is zero or negative.",
+    remediation:
+      "Provide a strictly positive committed rate, or omit it to disable rate locking.",
+  },
+  {
+    code: ContractErrorCode.ZeroAddress,
+    name: "ZeroAddress",
+    description: "A required address argument is the all-zero placeholder address.",
+    remediation:
+      "Supply a real Stellar account or contract address instead of the zero address.",
+  },
+  {
+    code: ContractErrorCode.BeneficiaryUnchanged,
+    name: "BeneficiaryUnchanged",
+    description: "The new beneficiary is identical to the current beneficiary.",
+    remediation:
+      "Provide a different beneficiary address, or skip the update.",
+  },
+  {
+    code: ContractErrorCode.InvalidStreamParams,
+    name: "InvalidStreamParams",
+    description: "A payment stream was created with a non-positive rate or zero duration.",
+    remediation:
+      "Use a positive per-second rate and a non-zero stream duration.",
+  },
+  {
+    code: ContractErrorCode.StreamTerminated,
+    name: "StreamTerminated",
+    description: "The payment stream has already been terminated.",
+    remediation:
+      "Query the stream state; terminated streams cannot be withdrawn from or cancelled again.",
+  },
+  {
+    code: ContractErrorCode.InvalidExtension,
+    name: "InvalidExtension",
+    description: "An unlock-time extension of zero seconds was requested.",
+    remediation:
+      "Request a positive number of seconds when extending the escrow lock.",
+  },
+  {
+    code: ContractErrorCode.StorageCorrupted,
+    name: "StorageCorrupted",
+    description: "An internal storage collection was read out of bounds, indicating corrupted state.",
+    remediation:
+      "Report the transaction hash to the protocol maintainers; this indicates an internal invariant violation.",
   },
 ];
 
@@ -824,6 +977,24 @@ export function contractErrorFromCode(
       return new HashlockNotSetError(details);
     case ContractErrorCode.SecondaryBeneficiaryNotFound:
       return new SecondaryBeneficiaryNotFoundError(details);
+    case ContractErrorCode.InvalidKycSignature:
+    case ContractErrorCode.KycAttestationExpired:
+    case ContractErrorCode.KycNotVerified:
+    case ContractErrorCode.SwapFailed:
+    case ContractErrorCode.SlippageExceeded:
+    case ContractErrorCode.InsufficientStake:
+    case ContractErrorCode.StakeCooldownNotMet:
+    case ContractErrorCode.NoStakeFound:
+    case ContractErrorCode.DuplicateEscrowId:
+    case ContractErrorCode.InvalidOracleRate:
+    case ContractErrorCode.InvalidCommittedRate:
+    case ContractErrorCode.ZeroAddress:
+    case ContractErrorCode.BeneficiaryUnchanged:
+    case ContractErrorCode.InvalidStreamParams:
+    case ContractErrorCode.StreamTerminated:
+    case ContractErrorCode.InvalidExtension:
+    case ContractErrorCode.StorageCorrupted:
+      return new ContractError(CONTRACT_ERROR_CATALOG[code as ContractErrorCode], details);
     default:
       return new UnknownContractError(code, details);
   }

@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -72,6 +74,7 @@ type RPCError struct {
 // RPCQuorumClient multiplexes requests across primary and secondary RPC URLs.
 // It detects ledger height lag (>5 ledgers behind) and triggers automatic failover.
 type RPCQuorumClient struct {
+	mu           sync.RWMutex
 	primaryURL   string
 	secondaryURL string
 	currentURL   string
@@ -82,101 +85,93 @@ type RPCQuorumClient struct {
 
 // NewRPCQuorumClient creates a new RPCQuorumClient.
 func NewRPCQuorumClient(primaryURL, secondaryURL string, logger *slog.Logger) *RPCQuorumClient {
-	q := &RPCQuorumClient{
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &RPCQuorumClient{
 		primaryURL:   primaryURL,
 		secondaryURL: secondaryURL,
 		currentURL:   primaryURL,
 		rpcClient:    &http.Client{Timeout: 10 * time.Second},
 		logger:       logger,
 	}
-	return q
 }
 
 // URL returns the currently active RPC URL.
 func (q *RPCQuorumClient) URL() string {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
 	return q.currentURL
 }
 
 // GetLatestLedger returns the latest ledger sequence from the active RPC URL.
 func (q *RPCQuorumClient) GetLatestLedger(ctx context.Context) (uint32, error) {
-	return q.doGetLatestLedger(q.currentURL, ctx)
+	return q.doGetLatestLedger(q.URL(), ctx)
 }
 
 // GetEvents queries events from the active RPC URL.
 func (q *RPCQuorumClient) GetEvents(ctx context.Context, startLedger uint32, filters []EventFilter) ([]EventItem, uint32, error) {
-	return q.doGetEvents(q.currentURL, ctx, startLedger, filters)
+	return q.doGetEvents(q.URL(), ctx, startLedger, filters)
 }
 
-// doGetLatestLedger performs getLatestLedger RPC call.
-func (q *RPCQuorumClient) doGetLatestLedger(url string, ctx context.Context) (uint32, error) {
+// doRPC executes a JSON-RPC 2.0 POST call against url and validates HTTP and RPC errors.
+func (q *RPCQuorumClient) doRPC(ctx context.Context, url, method string, params interface{}) (*RPCResponse, error) {
 	reqBody := RPCRequest{
 		JSONRPC: "2.0",
 		ID:      1,
-		Method:  "getLatestLedger",
+		Method:  method,
+		Params:  params,
 	}
 	jsonBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return 0, fmt.Errorf("marshal error: %w", err)
+		return nil, fmt.Errorf("marshal error: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
 	if err != nil {
-		return 0, fmt.Errorf("create request error: %w", err)
+		return nil, fmt.Errorf("create request error: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := q.rpcClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("RPC HTTP error: %w", err)
+		return nil, fmt.Errorf("RPC HTTP error: %w", err)
 	}
 	defer resp.Body.Close()
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, fmt.Errorf("read body error: %w", err)
+		return nil, fmt.Errorf("read body error: %w", err)
 	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return nil, fmt.Errorf("RPC HTTP status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
 	var rpcResp RPCResponse
 	if err := json.Unmarshal(body, &rpcResp); err != nil {
-		return 0, fmt.Errorf("unmarshal error: %w", err)
+		return nil, fmt.Errorf("unmarshal error: %w", err)
 	}
 	if rpcResp.Error != nil {
-		return 0, fmt.Errorf("RPC error: %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, fmt.Errorf("RPC error: %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+	}
+	return &rpcResp, nil
+}
+
+// doGetLatestLedger performs getLatestLedger RPC call.
+func (q *RPCQuorumClient) doGetLatestLedger(url string, ctx context.Context) (uint32, error) {
+	rpcResp, err := q.doRPC(ctx, url, "getLatestLedger", nil)
+	if err != nil {
+		return 0, err
 	}
 	return rpcResp.Result.LatestLedger, nil
 }
 
 // doGetEvents performs getEvents RPC call.
 func (q *RPCQuorumClient) doGetEvents(url string, ctx context.Context, startLedger uint32, filters []EventFilter) ([]EventItem, uint32, error) {
-	reqBody := RPCRequest{
-		JSONRPC: "2.0",
-		ID:      1,
-		Method:  "getEvents",
-		Params: GetEventsParams{
-			StartLedger: startLedger,
-			Filters:     filters,
-		},
-	}
-	jsonBytes, err := json.Marshal(reqBody)
+	rpcResp, err := q.doRPC(ctx, url, "getEvents", GetEventsParams{
+		StartLedger: startLedger,
+		Filters:     filters,
+	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("marshal error: %w", err)
-	}
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(jsonBytes))
-	if err != nil {
-		return nil, 0, fmt.Errorf("create request error: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := q.rpcClient.Do(req)
-	if err != nil {
-		return nil, 0, fmt.Errorf("RPC HTTP error: %w", err)
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, 0, fmt.Errorf("read body error: %w", err)
-	}
-	var rpcResp RPCResponse
-	if err := json.Unmarshal(body, &rpcResp); err != nil {
-		return nil, 0, fmt.Errorf("unmarshal error: %w", err)
-	}
-	if rpcResp.Error != nil {
-		return nil, 0, fmt.Errorf("RPC error: %d: %s", rpcResp.Error.Code, rpcResp.Error.Message)
+		return nil, 0, err
 	}
 	return rpcResp.Result.Events, rpcResp.Result.LatestLedger, nil
 }
@@ -187,19 +182,27 @@ func (q *RPCQuorumClient) Failover(ctx context.Context) string {
 	primaryLedger, err := q.doGetLatestLedger(q.primaryURL, ctx)
 	if err != nil {
 		q.logger.Warn("Primary RPC failed, failing over to secondary", "error", err)
+		q.mu.Lock()
 		q.currentURL = q.secondaryURL
-		return q.currentURL
+		active := q.currentURL
+		q.mu.Unlock()
+		return active
 	}
 
 	secondaryLedger, err := q.doGetLatestLedger(q.secondaryURL, ctx)
 	if err != nil {
 		q.logger.Warn("Secondary RPC failed, keeping primary", "error", err)
-		return q.currentURL
+		q.mu.Lock()
+		q.currentURL = q.primaryURL
+		active := q.currentURL
+		q.mu.Unlock()
+		return active
 	}
 
 	diff := int(primaryLedger) - int(secondaryLedger)
 	q.logger.Info("RPC quorum probe", "primary", primaryLedger, "secondary", secondaryLedger, "diff", diff)
 
+	q.mu.Lock()
 	if diff > 5 {
 		q.logger.Warn("Secondary RPC lagging behind primary", "lag", diff, "threshold", 5)
 		q.currentURL = q.secondaryURL
@@ -210,5 +213,7 @@ func (q *RPCQuorumClient) Failover(ctx context.Context) string {
 		q.logger.Info("Secondary is ahead, using secondary", "lag", diff)
 		q.currentURL = q.secondaryURL
 	}
-	return q.currentURL
+	active := q.currentURL
+	q.mu.Unlock()
+	return active
 }

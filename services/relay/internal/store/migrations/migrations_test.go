@@ -56,6 +56,18 @@ func TestEmbeddedSQLFiles(t *testing.T) {
 	if !strings.Contains(migrations[1].DownSQL, "DROP TABLE IF EXISTS anchor_transactions") {
 		t.Errorf("migration 2 DownSQL missing DROP TABLE")
 	}
+
+	if len(migrations) < 4 || migrations[3].Version != 4 || migrations[3].Name != "dlq_events" {
+		t.Fatalf("expected migration 4 dlq_events")
+	}
+	for _, col := range []string{"CREATE TABLE IF NOT EXISTS dlq_events", "error_trace", "attempt_count", "payload"} {
+		if !strings.Contains(migrations[3].UpSQL, col) {
+			t.Errorf("migration 4 UpSQL missing %q", col)
+		}
+	}
+	if !strings.Contains(migrations[3].DownSQL, "DROP TABLE IF EXISTS dlq_events") {
+		t.Errorf("migration 4 DownSQL missing DROP TABLE")
+	}
 }
 
 func TestLoadMigrationsCustomFS(t *testing.T) {
@@ -308,13 +320,13 @@ func TestMigratorRunPendingAndRollback(t *testing.T) {
 		t.Fatalf("RunPending() failed: %v", err)
 	}
 
-	// Should now be at version 3, clean
+	// Should now be at version 4, clean
 	ver, dirty, err = migrator.GetVersion(ctx)
 	if err != nil {
 		t.Fatalf("GetVersion() unexpected error: %v", err)
 	}
-	if ver != 3 || dirty {
-		t.Fatalf("expected version 3 clean, got version=%d dirty=%v", ver, dirty)
+	if ver != 4 || dirty {
+		t.Fatalf("expected version 4 clean, got version=%d dirty=%v", ver, dirty)
 	}
 
 	// 3. Running pending again should be idempotent
@@ -322,7 +334,15 @@ func TestMigratorRunPendingAndRollback(t *testing.T) {
 		t.Fatalf("second RunPending() failed: %v", err)
 	}
 
-	// 4. Rollback latest migration (version 3 -> 2)
+	// 4a. Rollback latest migration (version 4 -> 3)
+	if err := migrator.RollbackLatest(ctx); err != nil {
+		t.Fatalf("RollbackLatest() failed: %v", err)
+	}
+	if ver, dirty, err = migrator.GetVersion(ctx); err != nil || ver != 3 || dirty {
+		t.Fatalf("expected version 3 clean after rollback, got version=%d dirty=%v err=%v", ver, dirty, err)
+	}
+
+	// 4b. Rollback latest migration (version 3 -> 2)
 	if err := migrator.RollbackLatest(ctx); err != nil {
 		t.Fatalf("RollbackLatest() failed: %v", err)
 	}

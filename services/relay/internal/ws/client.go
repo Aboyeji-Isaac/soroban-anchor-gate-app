@@ -14,6 +14,10 @@ const (
 	pongWait       = 60 * time.Second
 	pingPeriod     = (pongWait * 9) / 10
 	maxMessageSize = 512
+
+	// maxSubscriptionValueLen bounds escrow IDs and payer addresses accepted in
+	// inbound subscription messages.
+	maxSubscriptionValueLen = 128
 )
 
 // Client is a middleman between the WebSocket connection and the Hub.
@@ -22,7 +26,10 @@ type Client struct {
 	conn     *websocket.Conn
 	send     chan []byte
 	channels map[string]bool
-	mu       sync.Mutex
+	// escrowTopics and payerTopics hold per-client topic filters.
+	escrowTopics map[string]bool
+	payerTopics  map[string]bool
+	mu           sync.Mutex
 }
 
 // readPump pumps messages from the websocket connection to the hub.
@@ -49,31 +56,92 @@ func (c *Client) readPump() {
 	}
 }
 
-// handleIncomingMessage parses client messages (such as channel subscriptions).
+// sanitizeSubscriptionValue trims and validates an escrow_id or payer filter.
+// It rejects empty values, over-long values, whitespace, control bytes and '/'.
+func sanitizeSubscriptionValue(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" || len(value) > maxSubscriptionValueLen {
+		return ""
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b < 0x21 || b > 0x7e || b == '/' {
+			return ""
+		}
+	}
+	return value
+}
+
+// handleIncomingMessage parses client messages (such as channel, escrow and payer subscriptions).
 func (c *Client) handleIncomingMessage(data []byte) {
+	// Enforce the message size limit defensively even if the transport limit changes.
+	if len(data) == 0 || len(data) > maxMessageSize {
+		return
+	}
+
 	var msg ClientMessage
-	if err := json.Unmarshal(data, &msg); err == nil && msg.Action != "" {
-		switch strings.ToLower(msg.Action) {
+	if err := json.Unmarshal(data, &msg); err == nil && strings.TrimSpace(msg.Action) != "" {
+		action := strings.ToLower(strings.TrimSpace(msg.Action))
+		switch action {
 		case "subscribe":
-			if msg.Channel != "" {
-				c.hub.Subscribe(c, msg.Channel)
-			}
+			c.applyTopicFilters(msg, true)
 		case "unsubscribe":
-			if msg.Channel != "" {
-				c.hub.Unsubscribe(c, msg.Channel)
-			}
+			c.applyTopicFilters(msg, false)
 		}
 		return
 	}
 
-	// Also support raw string commands like "subscribe:escrow:123"
+	// Also support raw string commands like "subscribe:escrow:123" or "subscribe:payer:G..."
 	str := strings.TrimSpace(string(data))
-	if strings.HasPrefix(str, "subscribe:") {
-		c.hub.Subscribe(c, str)
-	} else if strings.HasPrefix(str, "unsubscribe:") {
+	if strings.HasPrefix(str, "subscribe:") && len(str) <= maxMessageSize {
+		if channel := validateRawChannel(str); channel != "" {
+			c.hub.Subscribe(c, channel)
+		}
+	} else if strings.HasPrefix(str, "unsubscribe:") && len(str) <= maxMessageSize {
 		channel := strings.TrimPrefix(str, "un")
-		c.hub.Unsubscribe(c, channel)
+		if channel = validateRawChannel(channel); channel != "" {
+			c.hub.Unsubscribe(c, channel)
+		}
 	}
+}
+
+// applyTopicFilters applies escrow_id, payer and channel filters from a parsed message.
+func (c *Client) applyTopicFilters(msg ClientMessage, subscribe bool) {
+	if escrowID := sanitizeSubscriptionValue(msg.EscrowID); escrowID != "" {
+		if subscribe {
+			c.hub.SubscribeEscrow(c, escrowID)
+		} else {
+			c.hub.UnsubscribeEscrow(c, escrowID)
+		}
+	}
+	if payer := sanitizeSubscriptionValue(msg.Payer); payer != "" {
+		if subscribe {
+			c.hub.SubscribePayer(c, payer)
+		} else {
+			c.hub.UnsubscribePayer(c, payer)
+		}
+	}
+	if channel := strings.TrimSpace(msg.Channel); channel != "" && len(channel) <= maxMessageSize {
+		if subscribe {
+			c.hub.Subscribe(c, channel)
+		} else {
+			c.hub.Unsubscribe(c, channel)
+		}
+	}
+}
+
+// validateRawChannel validates a raw channel token like "subscribe:escrow:101".
+func validateRawChannel(str string) string {
+	if len(str) == 0 || len(str) > maxSubscriptionValueLen+32 {
+		return ""
+	}
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		if b < 0x21 || b > 0x7e {
+			return ""
+		}
+	}
+	return str
 }
 
 // writePump pumps messages from the hub to the websocket connection.
