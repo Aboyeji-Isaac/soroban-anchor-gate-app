@@ -116,6 +116,14 @@ export enum ContractErrorCode {
   StakeCooldownNotMet = 37,
   /** No stake record exists for the anchor. */
   NoStakeFound = 38,
+  /** New escrow creation is halted by the emergency circuit breaker. */
+  ContractPaused = 39,
+  /** Emergency pause duration is zero or exceeds the 72-hour maximum. */
+  InvalidPauseDuration = 40,
+  /** Escrow amount is below the per-token minimum floor. */
+  BelowMinimumAmount = 41,
+  /** Minimum escrow amount floor is negative. */
+  InvalidMinAmount = 42,
 }
 
 /**
@@ -412,6 +420,33 @@ export const CONTRACT_ERROR_DEFINITIONS: readonly ContractErrorDefinition[] = [
     description: "No stake record exists for the anchor.",
     remediation:
       "Stake collateral with anchorStake before attempting to slash or unstake.",
+  },
+  {
+    code: ContractErrorCode.ContractPaused,
+    name: "ContractPaused",
+    description:
+      "New escrow creation is halted by the emergency circuit breaker.",
+    remediation:
+      "Wait for the pause to auto-expire (maximum 72 hours) or ask an admin to unpause, then retry. Refunds and releases remain available.",
+  },
+  {
+    code: ContractErrorCode.InvalidPauseDuration,
+    name: "InvalidPauseDuration",
+    description: "Emergency pause duration is outside 1..=259200 seconds.",
+    remediation: "Supply a duration between 1 second and 72 hours.",
+  },
+  {
+    code: ContractErrorCode.BelowMinimumAmount,
+    name: "BelowMinimumAmount",
+    description: "Escrow amount is below the per-token minimum floor.",
+    remediation:
+      "Increase the amount to at least the floor returned by getMinTokenAmount, or ask an admin to lower it.",
+  },
+  {
+    code: ContractErrorCode.InvalidMinAmount,
+    name: "InvalidMinAmount",
+    description: "Minimum escrow amount floor is negative.",
+    remediation: "Supply a non-negative floor; 0 disables it.",
   },
 ];
 
@@ -904,6 +939,10 @@ export function contractErrorFromCode(
     case ContractErrorCode.InsufficientStake:
     case ContractErrorCode.StakeCooldownNotMet:
     case ContractErrorCode.NoStakeFound:
+    case ContractErrorCode.ContractPaused:
+    case ContractErrorCode.InvalidPauseDuration:
+    case ContractErrorCode.BelowMinimumAmount:
+    case ContractErrorCode.InvalidMinAmount:
       return new ContractError(CONTRACT_ERROR_CATALOG[code as ContractErrorCode], details);
     default:
       return new UnknownContractError(code, details);

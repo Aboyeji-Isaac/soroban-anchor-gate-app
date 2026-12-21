@@ -6872,3 +6872,244 @@ fn test_extend_lock_duration_requires_payer_auth() {
     assert_eq!(auths.len(), 1);
     assert_eq!(auths[0].0, payer);
 }
+
+// ---------------------------------------------------------------------------
+// Issue 46: emergency circuit-breaker pause with time-bound auto-expire
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_pause_blocks_create_escrow_and_auto_expires() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &200);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    assert!(!client.is_paused());
+    let expiration = client.pause_contract(&admin, &(72 * 3600));
+    assert_eq!(expiration, 1_000_000 + 72 * 3600);
+    assert!(client.is_paused());
+    let state = client.get_emergency_pause_state();
+    assert!(state.paused);
+    assert_eq!(state.initiator, Some(admin.clone()));
+    assert_eq!(state.expiration_timestamp, expiration);
+
+    let profile_hash = BytesN::from_array(&env, &[46u8; 32]);
+    let res = client.try_create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &3600,
+    );
+    assert_eq!(res, Err(Ok(EscrowError::ContractPaused)));
+
+    // One second before expiration the pause still holds.
+    env.ledger().with_mut(|l| l.timestamp = expiration - 1);
+    assert!(client.is_paused());
+
+    // At expiration the state automatically reverts to active.
+    env.ledger().with_mut(|l| l.timestamp = expiration);
+    assert!(!client.is_paused());
+    let state = client.get_emergency_pause_state();
+    assert!(!state.paused);
+    assert_eq!(state.initiator, Some(admin));
+    assert_eq!(state.expiration_timestamp, expiration);
+
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &3600,
+    );
+    assert_eq!(escrow_id, 1);
+}
+
+#[test]
+fn test_pause_requires_multi_admin_and_valid_duration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    // Non-admin cannot pause or unpause.
+    assert_eq!(
+        client.try_pause_contract(&payer, &3600),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_unpause_contract(&payer),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+
+    // Zero and over-72h durations are rejected so the pause always expires.
+    assert_eq!(
+        client.try_pause_contract(&admin, &0),
+        Err(Ok(EscrowError::InvalidPauseDuration))
+    );
+    assert_eq!(
+        client.try_pause_contract(&admin, &(72 * 3600 + 1)),
+        Err(Ok(EscrowError::InvalidPauseDuration))
+    );
+
+    // A registered second admin (multi-admin registry) can pause and unpause.
+    let admin2 = Address::generate(&env);
+    client.add_admin(&admin, &admin2);
+    assert!(client.try_pause_contract(&admin2, &3600).is_ok());
+    assert!(client.is_paused());
+    assert_eq!(
+        client.get_emergency_pause_state().initiator,
+        Some(admin2.clone())
+    );
+    client.unpause_contract(&admin2);
+    assert!(!client.is_paused());
+}
+
+#[test]
+fn test_emergency_refund_remains_operational_while_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000);
+
+    let profile_hash = BytesN::from_array(&env, &[47u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &3600,
+    );
+    assert_eq!(token_client.balance(&payer), 40_000);
+
+    client.pause_contract(&admin, &(72 * 3600));
+    assert!(client.is_paused());
+
+    // Past unlock, the payer refund still works during the pause.
+    env.ledger().with_mut(|l| l.timestamp = 1_000_000 + 3600);
+    client.claim_refund(&escrow_id, &payer);
+    assert_eq!(token_client.balance(&payer), 50_000);
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Refunded);
+}
+
+// ---------------------------------------------------------------------------
+// Issue 266: consistent minimum escrow amount floor per token
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_min_token_amount_floor_enforced_on_create_paths() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &200);
+
+    // No floor configured by default; dust succeeds before configuration is
+    // covered by existing tests. Configure a floor of 1_000.
+    assert_eq!(client.get_min_token_amount(&token_client.address), 0);
+    client.set_min_token_amount(&admin, &token_client.address, &1_000);
+    assert_eq!(client.get_min_token_amount(&token_client.address), 1_000);
+
+    let profile_hash = BytesN::from_array(&env, &[66u8; 32]);
+
+    // Dust deposit reverts cleanly via create_escrow.
+    let res_dust = client.try_create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &999,
+        &profile_hash,
+        &3600,
+    );
+    assert_eq!(res_dust, Err(Ok(EscrowError::BelowMinimumAmount)));
+    assert_eq!(token_client.balance(&payer), 50_000);
+
+    // Dust also reverts via create_escrow_with_params.
+    let dust_params = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 1,
+        profile_hash: profile_hash.clone(),
+        lock_duration: 3600,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: None,
+        secondary_beneficiary: None,
+    };
+    assert_eq!(
+        client.try_create_escrow_with_params(&dust_params),
+        Err(Ok(EscrowError::BelowMinimumAmount))
+    );
+
+    // Exactly at the floor and above it succeed.
+    let at_floor = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &1_000,
+        &profile_hash,
+        &3600,
+    );
+    assert_eq!(at_floor, 1);
+    let valid_params = EscrowInitParams {
+        amount: 5_000,
+        ..dust_params
+    };
+    assert_eq!(client.create_escrow_with_params(&valid_params), 2);
+}
+
+#[test]
+fn test_set_min_token_amount_admin_only_and_zero_disables() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 50_000);
+    client.init(&admin, &treasury, &200);
+
+    assert_eq!(
+        client.try_set_min_token_amount(&payer, &token_client.address, &1_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(
+        client.try_set_min_token_amount(&admin, &token_client.address, &-1),
+        Err(Ok(EscrowError::InvalidMinAmount))
+    );
+
+    // Registered multi-admin can set the floor; setting 0 disables it again.
+    let admin2 = Address::generate(&env);
+    client.add_admin(&admin, &admin2);
+    client.set_min_token_amount(&admin2, &token_client.address, &10_000);
+    let profile_hash = BytesN::from_array(&env, &[67u8; 32]);
+    assert_eq!(
+        client.try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &9_999,
+            &profile_hash,
+            &3600,
+        ),
+        Err(Ok(EscrowError::BelowMinimumAmount))
+    );
+    client.set_min_token_amount(&admin, &token_client.address, &0);
+    assert_eq!(client.get_min_token_amount(&token_client.address), 0);
+    assert!(client
+        .try_create_escrow(
+            &payer,
+            &beneficiary,
+            &token_client.address,
+            &1,
+            &profile_hash,
+            &3600,
+        )
+        .is_ok());
+}

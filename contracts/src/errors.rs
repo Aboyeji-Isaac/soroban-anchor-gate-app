@@ -50,4 +50,10 @@ pub enum EscrowError {
     InsufficientStake = 36,
     StakeCooldownNotMet = 37,
     NoStakeFound = 38,
+    // Emergency circuit-breaker pause (Issue 46)
+    ContractPaused = 39,
+    InvalidPauseDuration = 40,
+    // Minimum escrow amount floor per token (Issue 266)
+    BelowMinimumAmount = 41,
+    InvalidMinAmount = 42,
 }

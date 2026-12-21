@@ -56,6 +56,10 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   36: { name: "InsufficientStake", explanation: "The anchor does not have enough staked collateral to cover this operation." },
   37: { name: "StakeCooldownNotMet", explanation: "The 14-day collateral cooldown period has not elapsed yet." },
   38: { name: "NoStakeFound", explanation: "No active collateral stake record exists for this anchor." },
+  39: { name: "ContractPaused", explanation: "New escrow creation is temporarily paused by the emergency circuit breaker. Refunds and releases still work; try again after the pause expires." },
+  40: { name: "InvalidPauseDuration", explanation: "The emergency pause duration must be between 1 second and 72 hours." },
+  41: { name: "BelowMinimumAmount", explanation: "This amount is below the minimum escrow floor configured for this token. Increase the amount and try again." },
+  42: { name: "InvalidMinAmount", explanation: "The minimum escrow amount floor cannot be negative." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */
