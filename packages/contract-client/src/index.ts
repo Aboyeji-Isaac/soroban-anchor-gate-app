@@ -1515,3 +1515,4 @@ export * from "./time";
 export * from "./errors";
 export * from "./batch";
 export * from "./wallets";
+export * from "./budget";
