@@ -29,8 +29,12 @@ import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
-import { escrowInitParamsToScVal } from "./encoding";
-import type { EscrowInitParamsInput } from "./encoding";
+import {
+  calculateStreamTotalAmount,
+  decodeEscrowStream,
+  escrowInitParamsToScVal,
+} from "./encoding";
+import type { EscrowInitParamsInput, EscrowStream } from "./encoding";
 import {
   disbursementCommitmentsToScVal,
   scValToEscrowsPaginated,
