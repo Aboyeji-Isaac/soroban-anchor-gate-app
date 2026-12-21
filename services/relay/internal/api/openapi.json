@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Soroban Anchor Gate Relay Administrative & Monitoring API",
-    "description": "Secured REST API for daemon sync inspection, operational pausing, escrow queries, and lifecycle event monitoring.",
+    "description": "Secured REST API for daemon sync inspection, operational pausing, escrow queries, lifecycle event monitoring, OpenAPI spec serving, and Prometheus metrics.",
     "version": "1.0.0"
   },
   "servers": [
@@ -80,17 +80,63 @@
         },
         "required": ["escrow_id", "contract_id", "status", "amount", "payer", "beneficiary", "profile_hash"]
       },
+      "EventRecord": {
+        "type": "object",
+        "properties": {
+          "event_id": { "type": "string", "example": "0000005000-0000000001" },
+          "state": { "type": "string", "example": "completed" },
+          "updated_at": { "type": "integer", "example": 1700000000 },
+          "error": { "type": "string", "example": "" }
+        },
+        "required": ["event_id", "state", "updated_at"]
+      },
+      "EventsResponse": {
+        "type": "object",
+        "properties": {
+          "count": { "type": "integer", "example": 1 },
+          "events": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EventRecord" }
+          }
+        },
+        "required": ["count", "events"]
+      },
       "ErrorResponse": {
         "type": "object",
         "properties": {
+          "code": { "type": "string", "example": "UNAUTHORIZED" },
           "error": { "type": "string", "example": "unauthorized" },
-          "message": { "type": "string", "example": "missing or invalid admin API key" }
+          "message": { "type": "string", "example": "missing or invalid admin API key" },
+          "request_id": { "type": "string", "example": "trace-client-abc-123" }
         },
-        "required": ["error", "message"]
+        "required": ["code", "error", "message"]
       }
     }
   },
   "paths": {
+    "/health": {
+      "get": {
+        "summary": "Relay Health Status",
+        "responses": {
+          "200": {
+            "description": "Daemon is healthy",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "summary": "Kubernetes / Load Balancer Health Probe",
@@ -100,6 +146,14 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/HealthResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
               }
             }
           }
@@ -115,6 +169,37 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/StatusResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "summary": "List Observed Relay Events",
+        "responses": {
+          "200": {
+            "description": "Observed processing events with total count",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/EventsResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
               }
             }
           }
@@ -145,8 +230,24 @@
               }
             }
           },
+          "400": {
+            "description": "Invalid JSON request body",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
           "401": {
             "description": "Missing or invalid admin API key",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
@@ -190,6 +291,75 @@
             "content": {
               "application/json": {
                 "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "summary": "Serve Embedded OpenAPI 3 Specification",
+        "responses": {
+          "200": {
+            "description": "OpenAPI document as JSON",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/swagger.json": {
+      "get": {
+        "summary": "Serve Swagger-Compatible OpenAPI 3 Specification",
+        "responses": {
+          "200": {
+            "description": "OpenAPI document as JSON",
+            "content": {
+              "application/json": {
+                "schema": { "type": "object" }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus Metrics Exposition",
+        "responses": {
+          "200": {
+            "description": "Prometheus text exposition format metrics",
+            "content": {
+              "text/plain": {
+                "schema": { "type": "string" }
               }
             }
           }

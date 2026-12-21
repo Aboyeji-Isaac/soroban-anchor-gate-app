@@ -3,14 +3,23 @@ package sep10
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// tokenRefreshMargin is the proactive refresh window before JWT expiry.
+	tokenRefreshMargin = 60 * time.Second
+	// defaultTokenTTL is used when a returned JWT has no parseable exp claim.
+	defaultTokenTTL = 1 * time.Hour
 )
 
 // ChallengeSigner defines the function signature for signing a challenge transaction XDR.
@@ -26,6 +35,10 @@ type AuthClient struct {
 	mu        sync.RWMutex
 	jwtToken  string
 	expiresAt time.Time
+
+	// refreshMu serializes token refresh so concurrent callers trigger only
+	// one SEP-10 handshake (single-flight against thundering herds).
+	refreshMu sync.Mutex
 }
 
 // ChallengeResponse holds the JSON response returned by the anchor's SEP-10 auth endpoint.
@@ -154,13 +167,81 @@ func (c *AuthClient) SubmitSignedChallenge(ctx context.Context, signedXDR string
 		return "", time.Time{}, errors.New("anchor returned empty JWT token")
 	}
 
-	// Standard SEP-10 JWTs are valid for 24 hours; default cache TTL to 1 hour or until expiration
-	expiresAt := time.Now().Add(1 * time.Hour)
+	// Prefer the JWT exp claim; fall back to a safe default TTL when absent or malformed.
+	expiresAt, ok := parseJWTExpiry(tokenResp.Token)
+	if !ok {
+		expiresAt = time.Now().Add(defaultTokenTTL)
+	}
 	return tokenResp.Token, expiresAt, nil
+}
+
+// parseJWTExpiry extracts the numeric exp claim from a JWT without verifying
+// its signature and without external dependencies. It returns false when the
+// token shape or claim is invalid.
+func parseJWTExpiry(token string) (time.Time, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return time.Time{}, false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return time.Time{}, false
+		}
+	}
+
+	var claims struct {
+		Exp json.Number `json:"exp"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	if err := dec.Decode(&claims); err != nil {
+		return time.Time{}, false
+	}
+	if claims.Exp == "" {
+		return time.Time{}, false
+	}
+
+	exp, err := claims.Exp.Int64()
+	if err != nil {
+		asFloat, fErr := claims.Exp.Float64()
+		if fErr != nil {
+			return time.Time{}, false
+		}
+		exp = int64(asFloat)
+	}
+	if exp <= 0 {
+		return time.Time{}, false
+	}
+
+	return time.Unix(exp, 0), true
+}
+
+// cachedToken returns the cached JWT when it is still valid beyond the
+// proactive refresh margin.
+func (c *AuthClient) cachedToken() (string, bool) {
+	c.mu.RLock()
+	token := c.jwtToken
+	expiresAt := c.expiresAt
+	c.mu.RUnlock()
+
+	if token != "" && time.Now().Add(tokenRefreshMargin).Before(expiresAt) {
+		return token, true
+	}
+	return "", false
 }
 
 // Authenticate performs the full SEP-10 handshake: request challenge, sign, submit, and cache token.
 func (c *AuthClient) Authenticate(ctx context.Context) (string, error) {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	return c.authenticateLocked(ctx)
+}
+
+// authenticateLocked performs the handshake while the caller holds refreshMu.
+func (c *AuthClient) authenticateLocked(ctx context.Context) (string, error) {
 	if c.signer == nil {
 		return "", errors.New("challenge signer function not configured")
 	}
@@ -189,15 +270,20 @@ func (c *AuthClient) Authenticate(ctx context.Context) (string, error) {
 }
 
 // GetValidToken returns the cached JWT token if valid (with 60s margin), or performs authentication.
+// Concurrent callers that observe an expired or near-expiry token are serialized so only one
+// refresh handshake runs at a time, and later callers reuse the freshly cached token.
 func (c *AuthClient) GetValidToken(ctx context.Context) (string, error) {
-	c.mu.RLock()
-	token := c.jwtToken
-	expiresAt := c.expiresAt
-	c.mu.RUnlock()
-
-	if token != "" && time.Now().Add(60*time.Second).Before(expiresAt) {
+	if token, ok := c.cachedToken(); ok {
 		return token, nil
 	}
 
-	return c.Authenticate(ctx)
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	// Double-check after acquiring the refresh lock: another goroutine may have refreshed already.
+	if token, ok := c.cachedToken(); ok {
+		return token, nil
+	}
+
+	return c.authenticateLocked(ctx)
 }
