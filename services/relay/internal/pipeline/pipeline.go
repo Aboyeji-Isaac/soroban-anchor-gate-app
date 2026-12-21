@@ -45,6 +45,10 @@ type Pipeline struct {
 	workers  []chan store.OutboxEvent
 	wg       sync.WaitGroup
 	started  atomic.Bool
+	mu       sync.RWMutex
+	stopped  bool
+	stopCh   chan struct{}
+	stopOnce sync.Once
 	total    atomic.Int64
 	failures atomic.Int64
 }
@@ -71,6 +75,7 @@ func New(cfg Config, handler EventHandler, logger *slog.Logger) *Pipeline {
 		handler: handler,
 		logger:  logger,
 		workers: workers,
+		stopCh:  make(chan struct{}),
 	}
 }
 
@@ -88,28 +93,55 @@ func (p *Pipeline) Start(ctx context.Context) {
 }
 
 // Submit enqueues an event onto the worker whose index equals
-// hash(escrow_id) % NumWorkers.  It blocks if the worker's channel is full.
-// Returns false if the pipeline context is already done.
+// hash(escrow_id) % NumWorkers. It blocks if the worker's channel is full.
+// Returns false if the pipeline has been stopped or the context is done.
 func (p *Pipeline) Submit(ctx context.Context, escrowID string, event store.OutboxEvent) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+
+	p.mu.RLock()
+	if p.stopped {
+		p.mu.RUnlock()
+		return false
+	}
+
 	idx := workerIndex(escrowID, p.cfg.NumWorkers)
 	select {
 	case p.workers[idx] <- event:
+		p.mu.RUnlock()
 		return true
+	case <-p.stopCh:
+		p.mu.RUnlock()
+		return false
 	case <-ctx.Done():
+		p.mu.RUnlock()
 		return false
 	}
 }
 
 // Stop drains in-flight events and waits for all workers to finish.
+// Calling Stop more than once is safe and idempotent.
 func (p *Pipeline) Stop() {
-	for _, ch := range p.workers {
-		close(ch)
-	}
-	p.wg.Wait()
-	p.logger.Info("ledger event pipeline stopped",
-		"total_processed", p.total.Load(),
-		"total_failures", p.failures.Load(),
-	)
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
+
+		p.mu.Lock()
+		p.stopped = true
+		for _, ch := range p.workers {
+			close(ch)
+		}
+		p.mu.Unlock()
+
+		p.wg.Wait()
+		p.logger.Info("ledger event pipeline stopped",
+			"total_processed", p.total.Load(),
+			"total_failures", p.failures.Load(),
+		)
+	})
 }
 
 // Stats returns (total processed, total failures) counters.

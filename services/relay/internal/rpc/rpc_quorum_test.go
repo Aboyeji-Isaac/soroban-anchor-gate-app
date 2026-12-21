@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -195,19 +197,35 @@ func TestRPCQuorumClient_JSONRPCErrorPayload(t *testing.T) {
 }
 
 func TestRPCQuorumClient_HTTPErrorAndInvalidJSON(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpErrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte("not-json"))
 	}))
-	defer srv.Close()
+	defer httpErrSrv.Close()
 
-	client := NewRPCQuorumClient(srv.URL, srv.URL, newTestLogger())
+	client := NewRPCQuorumClient(httpErrSrv.URL, httpErrSrv.URL, newTestLogger())
 
-	if _, err := client.GetLatestLedger(context.Background()); err == nil || !strings.Contains(err.Error(), "unmarshal error") {
+	if _, err := client.GetLatestLedger(context.Background()); err == nil || !strings.Contains(err.Error(), "RPC HTTP status 502") {
+		t.Fatalf("expected RPC HTTP status 502 error from GetLatestLedger, got %v", err)
+	}
+
+	if _, _, err := client.GetEvents(context.Background(), 1, nil); err == nil || !strings.Contains(err.Error(), "RPC HTTP status 502") {
+		t.Fatalf("expected RPC HTTP status 502 error from GetEvents, got %v", err)
+	}
+
+	badJSONSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("not-json"))
+	}))
+	defer badJSONSrv.Close()
+
+	badJSONClient := NewRPCQuorumClient(badJSONSrv.URL, badJSONSrv.URL, newTestLogger())
+
+	if _, err := badJSONClient.GetLatestLedger(context.Background()); err == nil || !strings.Contains(err.Error(), "unmarshal error") {
 		t.Fatalf("expected unmarshal error from GetLatestLedger, got %v", err)
 	}
 
-	if _, _, err := client.GetEvents(context.Background(), 1, nil); err == nil || !strings.Contains(err.Error(), "unmarshal error") {
+	if _, _, err := badJSONClient.GetEvents(context.Background(), 1, nil); err == nil || !strings.Contains(err.Error(), "unmarshal error") {
 		t.Fatalf("expected unmarshal error from GetEvents, got %v", err)
 	}
 }
@@ -293,4 +311,167 @@ func TestRPCQuorumClient_GetEvents_Success(t *testing.T) {
 	if capturedReq.Method != "getEvents" {
 		t.Fatalf("expected method getEvents, got %q", capturedReq.Method)
 	}
+}
+
+func jsonRPCHandler(ledger *atomic.Uint32, events []EventItem, statusCode *atomic.Int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if statusCode != nil {
+			if code := int(statusCode.Load()); code >= 400 {
+				http.Error(w, "upstream error", code)
+				return
+			}
+		}
+
+		var req RPCRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		resp := RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: result{
+				LatestLedger: ledger.Load(),
+				Events:       events,
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}
+}
+
+func TestRPCQuorumClient_HTTPStatusErrors(t *testing.T) {
+	t.Parallel()
+
+	for _, code := range []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable} {
+		code := code
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "gateway failure", code)
+			}))
+			defer srv.Close()
+
+			client := NewRPCQuorumClient(srv.URL, srv.URL, nil)
+			if _, err := client.GetLatestLedger(context.Background()); err == nil || !strings.Contains(err.Error(), "RPC HTTP status") {
+				t.Fatalf("expected HTTP status error for %d in GetLatestLedger, got %v", code, err)
+			}
+			if _, _, err := client.GetEvents(context.Background(), 1, nil); err == nil || !strings.Contains(err.Error(), "RPC HTTP status") {
+				t.Fatalf("expected HTTP status error for %d in GetEvents, got %v", code, err)
+			}
+		})
+	}
+}
+
+func TestRPCQuorumClient_FailoverTransitions(t *testing.T) {
+	t.Parallel()
+
+	var primaryLedger, secondaryLedger atomic.Uint32
+	var primaryStatus, secondaryStatus atomic.Int32
+	primaryStatus.Store(http.StatusOK)
+	secondaryStatus.Store(http.StatusOK)
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonRPCHandler(&primaryLedger, nil, &primaryStatus)(w, r)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonRPCHandler(&secondaryLedger, nil, &secondaryStatus)(w, r)
+	}))
+	defer secondary.Close()
+
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, nil)
+
+	primaryStatus.Store(http.StatusServiceUnavailable)
+	if got := client.Failover(context.Background()); got != secondary.URL || client.URL() != secondary.URL {
+		t.Fatalf("expected failover to secondary %q, got %q", secondary.URL, got)
+	}
+
+	primaryStatus.Store(http.StatusOK)
+	primaryLedger.Store(100)
+	secondaryStatus.Store(http.StatusInternalServerError)
+	if got := client.Failover(context.Background()); got != primary.URL || client.URL() != primary.URL {
+		t.Fatalf("expected primary %q when secondary fails, got %q", primary.URL, got)
+	}
+
+	secondaryStatus.Store(http.StatusOK)
+	primaryLedger.Store(105)
+	secondaryLedger.Store(103)
+	if got := client.Failover(context.Background()); got != primary.URL {
+		t.Fatalf("expected primary %q for small diff, got %q", primary.URL, got)
+	}
+
+	primaryLedger.Store(105)
+	secondaryLedger.Store(110)
+	if got := client.Failover(context.Background()); got != secondary.URL {
+		t.Fatalf("expected secondary %q when ahead, got %q", secondary.URL, got)
+	}
+}
+
+func TestRPCQuorumClient_ConcurrentReadsAndFailover(t *testing.T) {
+	t.Parallel()
+
+	var primaryLedger, secondaryLedger atomic.Uint32
+	primaryLedger.Store(500)
+	secondaryLedger.Store(502)
+
+	var primaryStatus atomic.Int32
+	primaryStatus.Store(http.StatusOK)
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonRPCHandler(&primaryLedger, []EventItem{{ID: "p-ev"}}, &primaryStatus)(w, r)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		jsonRPCHandler(&secondaryLedger, []EventItem{{ID: "s-ev"}}, nil)(w, r)
+	}))
+	defer secondary.Close()
+
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, nil)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	const readers = 12
+	const writers = 4
+	const iterations = 25
+
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				if (id+j)%2 == 0 {
+					primaryStatus.Store(http.StatusServiceUnavailable)
+					secondaryLedger.Add(1)
+				} else {
+					primaryStatus.Store(http.StatusOK)
+					primaryLedger.Add(1)
+				}
+				u := client.Failover(ctx)
+				if u != primary.URL && u != secondary.URL {
+					t.Errorf("unexpected failover URL: %q", u)
+				}
+			}
+		}(i)
+	}
+
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				u := client.URL()
+				if u != primary.URL && u != secondary.URL {
+					t.Errorf("unexpected URL() value: %q", u)
+				}
+				_, _ = client.GetLatestLedger(ctx)
+				_, _, _ = client.GetEvents(ctx, 1, nil)
+			}
+		}()
+	}
+
+	wg.Wait()
 }
