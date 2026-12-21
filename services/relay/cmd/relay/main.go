@@ -85,8 +85,21 @@ func main() {
 			relayStore = store.NewMemoryStore(startLedger)
 		} else {
 			relayStore = durableStore
-			defer durableStore.Close()
 		}
+	}
+
+	// Graceful shutdown coordinator: on SIGTERM/SIGINT stop accepting ledger
+	// events, wait up to SHUTDOWN_TIMEOUT (default 30s) for in-flight anchor
+	// payouts, then close the HTTP server, workers, and database connections.
+	drainTimeout := defaultDrainTimeout
+	if s := os.Getenv("SHUTDOWN_TIMEOUT"); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			drainTimeout = d
+		}
+	}
+	coordinator := NewShutdownCoordinator(drainTimeout, logger)
+	if closer, ok := relayStore.(interface{ Close() error }); ok {
+		coordinator.OnShutdown("idempotency store", func(context.Context) error { return closer.Close() })
 	}
 
 	logger.Info("SorobanAnchor Gate Relay daemon starting",
@@ -124,7 +137,7 @@ func main() {
 	handler.Handle("/", apiServer.Handler())
 	httpServer := &http.Server{
 		Addr:         ":" + apiPort,
-		Handler:      telemetry.Middleware(handler),
+		Handler:      coordinator.HealthGate(telemetry.Middleware(handler)),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
@@ -146,7 +159,7 @@ func main() {
 			logger.Error("Failed to open database for migrations", "error", err)
 			os.Exit(1)
 		}
-		defer db.Close()
+		coordinator.OnShutdown("database", func(context.Context) error { return db.Close() })
 
 		migCtx, migCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		migrator := migrations.NewMigrator(db, logger)
@@ -185,7 +198,7 @@ func main() {
 	if err := outboxWorker.Start(ctx); err != nil {
 		logger.Error("Failed to start outbox background worker", "error", err)
 	}
-	defer outboxWorker.Stop()
+	coordinator.OnShutdown("outbox worker", func(context.Context) error { outboxWorker.Stop(); return nil })
 
 	// Initialize SEP-10 web authentication client if configured
 	anchorDomain := os.Getenv("ANCHOR_DOMAIN")
@@ -248,9 +261,16 @@ func main() {
 				if !ok {
 					return
 				}
+				done, trackErr := coordinator.Track()
+				if trackErr != nil {
+					// Shutting down: leave the event unacknowledged so it is
+					// re-delivered from the persisted cursor on restart.
+					logger.Warn("Dropping ledger event received during shutdown", "event_id", payload.EventID)
+					continue
+				}
 				metrics.RecordEscrowEvent("received")
 				processingStarted := time.Now()
-				processCtx, span := telemetry.Tracer().Start(ctx, "relay.process_escrow_event",
+				processCtx, span := telemetry.Tracer().Start(coordinator.WorkContext(), "relay.process_escrow_event",
 					trace.WithAttributes(
 						attribute.String("escrow.event_id", payload.EventID),
 						attribute.Int64("escrow.id", int64(payload.EscrowID)),
@@ -283,6 +303,7 @@ func main() {
 				}
 				metrics.ObserveLedgerProcessing(time.Since(processingStarted))
 				span.End()
+				done()
 			case <-ctx.Done():
 				return
 			}
@@ -292,12 +313,14 @@ func main() {
 	<-ctx.Done()
 	logger.Info("Shutting down relay daemon gracefully")
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer shutdownCancel()
-	_ = httpServer.Shutdown(shutdownCtx)
-	if err := shutdownTracer(shutdownCtx); err != nil {
-		logger.Error("Failed to flush OpenTelemetry tracer on shutdown", "error", err)
+	// Closers run in reverse order: HTTP server first, tracer last.
+	coordinator.OnShutdown("tracer", shutdownTracer)
+	coordinator.OnShutdown("http server", httpServer.Shutdown)
+	if err := coordinator.Shutdown(); err != nil {
+		logger.Error("Relay shutdown completed with errors", "error", err)
+		os.Exit(1)
 	}
+	logger.Info("Relay daemon stopped cleanly")
 }
 
 func handleMigrateCommand(logger *slog.Logger, args []string) {
