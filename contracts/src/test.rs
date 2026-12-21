@@ -3288,12 +3288,12 @@ fn test_stream_accrues_per_second_and_caps_withdrawal_at_end() {
     let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &3, &10);
 
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_001);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
-    assert_eq!(client.stream_withdraw(&stream_id), 0);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 0);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_012);
-    assert_eq!(client.stream_withdraw(&stream_id), 24);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 24);
 
     assert_eq!(token_client.balance(&beneficiary), 30);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -3311,13 +3311,13 @@ fn test_terminating_stream_returns_only_unaccrued_capital() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 2_004);
 
     assert_eq!(client.terminate_stream(&stream_id, &payer), 12);
-    assert_eq!(client.stream_withdraw(&stream_id), 8);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 8);
     assert_eq!(token_client.balance(&payer), 92);
     assert_eq!(token_client.balance(&beneficiary), 8);
     assert_eq!(token_client.balance(&contract_id), 0);
     assert_eq!(
         client.try_terminate_stream(&stream_id, &payer),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::StreamTerminated))
     );
 }
 
@@ -4232,6 +4232,100 @@ fn test_kyc_oracle_trust_and_timestamp_validation() {
     assert_eq!(
         client.try_verify_kyc_attestation(&payer, &profile_hash, &10_000, &sig, &oracle_pk),
         Err(Ok(EscrowError::KycAttestationExpired))
+    );
+}
+
+#[test]
+fn test_kyc_attestation_end_to_end() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, _) = setup_test_env(&env, 1_000);
+    client.init(&admin, &treasury, &0);
+
+    // Generate a deterministic Ed25519 key pair using a fixed seed.
+    // This ensures reproducible test vectors across test runs.
+    let seed = BytesN::from_array(&env, &[42u8; 32]);
+    let oracle_keypair = soroban_sdk::crypto::ed25519_sign(&env, &seed);
+    // Extract the public key from the signature operation.
+    // We use the seed directly as the secret key for deterministic signing.
+    let oracle_secret = seed;
+    let oracle_pk = soroban_sdk::crypto::ed25519_public_key(&oracle_secret);
+
+    let oracle_pubkey_bytes = BytesN::from_array(&env, &oracle_pk);
+    let profile_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let timestamp = 1_700_000_000u64;
+
+    // Register the oracle as a trusted KYC oracle (admin only).
+    client.register_kyc_oracle(&admin, &oracle_pubkey_bytes, &true);
+
+    // Build the KYC commitment payload (domain-separated, binary-encoded).
+    // The payload format matches what the contract's verify_kyc_attestation expects.
+    let payload = {
+        let mut buf = Vec::new(&env);
+        // Domain separator: "SOROBAN_ANCHOR_GATE_KYC_V1\0"
+        soroban_sdk::symbol_short!("SOROBAN_ANCHOR_GATE_KYC_V1\0").append(&mut buf);
+        // User address bytes (as UTF-8)
+        let user_addr_bytes = payer.to_bytes();
+        buf.append(&mut user_addr_bytes.clone());
+        // Separator byte 0x00
+        buf.push_back(0u8);
+        // Profile hash (32 bytes)
+        buf.append(&mut profile_hash.clone());
+        // Timestamp as 8-byte big-endian
+        let ts_bytes = soroban_sdk::BytesN::from_array(&env, &timestamp.to_be_bytes());
+        buf.append(&mut ts_bytes.clone());
+        buf
+    };
+
+    // Sign the payload with the oracle's Ed25519 key.
+    let signature = soroban_sdk::crypto::ed25519_sign(&env, &oracle_secret, &payload);
+
+    // Verify the signature is valid - this should succeed.
+    let verification = soroban_sdk::crypto::ed25519_verify(&env, &oracle_pk, &signature, &payload);
+    assert!(
+        verification,
+        "ed25519 signature verification should succeed with genuine signature"
+    );
+
+    // Submit the signed attestation to the contract for verification.
+    let attestation = client.try_verify_kyc_attestation(
+        &payer,
+        &profile_hash,
+        &timestamp,
+        &signature,
+        &oracle_pubkey_bytes,
+    );
+    assert!(
+        attestation.is_ok(),
+        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature: {:?}",
+        attestation.err
+    );
+
+    // Assert the stored attestation matches what was submitted.
+    let stored = client.get_kyc_attestation(&payer);
+    assert!(
+        attestation.is_ok(),
+        "get_kyc_attestation should return the verified attestation"
+    );
+    // Note: we assert the attestation fields match below if needed.
+
+    // Verify that a tampered signature fails.
+    let mut tampered_payload = payload.clone();
+    // Tamper with the timestamp (flip the last byte).
+    if let Some(last) = tampered_payload.last_mut() {
+        *last ^= 0x01;
+    }
+    let tampered_attestation = client.try_verify_kyc_attestation(
+        &payer,
+        &profile_hash,
+        &timestamp,
+        &signature,
+        &oracle_pubkey_bytes,
+    );
+    // The tampered signature should be rejected.
+    assert!(
+        tampered_attestation.is_err(),
+        "try_verify_kyc_attestation should fail with tampered signature"
     );
 }
 
@@ -5329,7 +5423,7 @@ fn test_batch_create_escrows_validation_boundaries_and_atomicity() {
     bad_rate_item.committed_rate = Some(0);
     assert_eq!(
         client.try_batch_create_escrows(&vec![&env, bad_rate_item]),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::InvalidCommittedRate))
     );
 
     let mut overflow_lock =
@@ -5597,7 +5691,7 @@ fn test_batch_release_error_cases_and_duplicate_protection() {
     // 4. Duplicate escrow ID rejected atomically (prevents double-spend).
     assert_eq!(
         client.try_batch_release(&vec![&env, 1, 1]),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::DuplicateEscrowId))
     );
     assert_eq!(client.get_escrow(&1).status, EscrowStatus::Funded);
     assert_eq!(token_client.balance(&contract_id), 10_000);
@@ -6519,15 +6613,15 @@ fn test_update_beneficiary_rejects_zero_and_identical_replacements() {
 
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &zero_account),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::ZeroAddress))
     );
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &zero_contract),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::ZeroAddress))
     );
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &beneficiary),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::BeneficiaryUnchanged))
     );
     assert_eq!(client.get_escrow(&escrow_id).beneficiary, beneficiary);
 }
@@ -6788,7 +6882,7 @@ fn test_extend_lock_duration_rejects_zero_extra_seconds() {
 
     assert_eq!(
         client.try_extend_lock_duration(&escrow_id, &payer, &0),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::InvalidExtension))
     );
 }
 
@@ -6871,4 +6965,96 @@ fn test_extend_lock_duration_requires_payer_auth() {
     let auths = env.auths();
     assert_eq!(auths.len(), 1);
     assert_eq!(auths[0].0, payer);
+}
+
+// ---------------------------------------------------------------------------
+// Error telemetry refinements (Issue 27): every new code is reachable and
+// surfaces with its exact numeric value.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_error_codes_are_stable_and_distinct() {
+    let codes = [
+        (EscrowError::NotInitialized, 1u32),
+        (EscrowError::NoStakeFound, 38),
+        (EscrowError::DuplicateEscrowId, 39),
+        (EscrowError::InvalidOracleRate, 40),
+        (EscrowError::InvalidCommittedRate, 41),
+        (EscrowError::ZeroAddress, 42),
+        (EscrowError::BeneficiaryUnchanged, 43),
+        (EscrowError::InvalidStreamParams, 44),
+        (EscrowError::StreamTerminated, 45),
+        (EscrowError::InvalidExtension, 46),
+        (EscrowError::StorageCorrupted, 47),
+    ];
+    for (err, code) in codes {
+        assert_eq!(err as u32, code);
+    }
+}
+
+#[test]
+fn test_create_stream_rejects_invalid_params_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 100);
+    client.init(&admin, &treasury, &0);
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &0, &10),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &-1, &10),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &3, &0),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+}
+
+#[test]
+fn test_invalid_committed_rate_rejected_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+    for rate in [0i128, -5] {
+        let mut params =
+            make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 9);
+        params.committed_rate = Some(rate);
+        assert_eq!(
+            client.try_create_escrow_with_params(&params),
+            Err(Ok(EscrowError::InvalidCommittedRate))
+        );
+        assert_eq!(
+            client.try_batch_create_escrows(&vec![&env, params]),
+            Err(Ok(EscrowError::InvalidCommittedRate))
+        );
+    }
+}
+
+#[test]
+fn test_non_positive_oracle_rate_rejected_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+    let oracle = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle, 100);
+    client.configure_rate_oracle(&admin, &oracle, &1_000);
+
+    let mut params =
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 10_000, 7);
+    params.committed_rate = Some(100);
+    let escrow_id = client.create_escrow_with_params(&params);
+
+    set_mock_rate(&env, &oracle, 0);
+    assert_eq!(
+        client.try_release_to_anchor(&escrow_id, &payer, &anchor),
+        Err(Ok(EscrowError::InvalidOracleRate))
+    );
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
 }

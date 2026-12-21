@@ -13,8 +13,8 @@ use crate::types::{
     SwapRoute, VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
-    contract, contractclient, contractimpl, symbol_short, token, xdr::ToXdr, Address, Bytes,
-    BytesN, Env, IntoVal, Symbol, Val, Vec,
+    contract, contractclient, contractimpl, panic_with_error, symbol_short, token, xdr::ToXdr,
+    Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
 const BPS_DIVISOR: i128 = 10_000;
@@ -184,7 +184,7 @@ impl EscrowGate {
             .ok_or(EscrowError::NotInitialized)?;
         let execution_rate = RateOracleClient::new(env, &oracle).get_rate(&record.token);
         if execution_rate <= 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidOracleRate);
         }
         let difference = if execution_rate >= committed_rate {
             execution_rate
@@ -362,6 +362,8 @@ impl EscrowGate {
 
         payer.require_auth();
 
+        Self::validate_lock_duration(&env, lock_duration)?;
+
         if amount <= 0 {
             return Err(EscrowError::ZeroAmount);
         }
@@ -514,7 +516,7 @@ impl EscrowGate {
         }
         let len = transfers.len();
         for idx in 0..len {
-            let (k1, k2, existing) = transfers.get(idx).unwrap();
+            let (k1, k2, existing) = transfers.get(idx).ok_or(EscrowError::StorageCorrupted)?;
             if k1 == *first && k2 == *second {
                 let updated = existing
                     .checked_add(delta)
@@ -535,7 +537,9 @@ impl EscrowGate {
     ) -> (i128, i128) {
         let len = balances.len();
         for idx in 0..len {
-            let (tok, remaining) = balances.get(idx).unwrap();
+            let (tok, remaining) = balances
+                .get(idx)
+                .unwrap_or_else(|| panic_with_error!(env, EscrowError::StorageCorrupted));
             if tok == *token {
                 return if remaining < requested {
                     let deficit = requested - remaining;
@@ -623,10 +627,10 @@ impl EscrowGate {
         // callers, or non-funded states before mutating state or moving funds.
         let mut records: Vec<(u64, EscrowRecord)> = Vec::new(&env);
         for i in 0..count {
-            let escrow_id = escrow_ids.get(i).unwrap();
+            let escrow_id = escrow_ids.get(i).ok_or(EscrowError::StorageCorrupted)?;
             for j in 0..i {
-                if escrow_ids.get(j).unwrap() == escrow_id {
-                    return Err(EscrowError::InvalidStatus);
+                if escrow_ids.get(j).ok_or(EscrowError::StorageCorrupted)? == escrow_id {
+                    return Err(EscrowError::DuplicateEscrowId);
                 }
             }
 
@@ -851,6 +855,46 @@ impl EscrowGate {
         Ok(())
     }
 
+    /// Sets admin-configurable minimum and maximum escrow lock duration bounds.
+    /// A bound of `0` disables that side of the validation.
+    pub fn set_lock_duration_bounds(
+        env: Env,
+        caller: Address,
+        min_secs: u64,
+        max_secs: u64,
+    ) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+
+        if min_secs > 0 && max_secs > 0 && min_secs > max_secs {
+            return Err(EscrowError::InvalidLockDurationBounds);
+        }
+
+        env.storage()
+            .instance()
+            .set(&DataKey::MinLockDuration, &min_secs);
+        env.storage()
+            .instance()
+            .set(&DataKey::MaxLockDuration, &max_secs);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+
+        env.events().publish(
+            (Symbol::new(&env, "lock_bounds_set"), caller),
+            (min_secs, max_secs),
+        );
+
+        Ok(())
+    }
+
     pub fn create_escrow(
         env: Env,
         payer: Address,
@@ -952,7 +996,7 @@ impl EscrowGate {
             return Err(EscrowError::InvalidBps);
         }
         if params.committed_rate.is_some_and(|rate| rate <= 0) {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidCommittedRate);
         }
         if let Some(secondary) = params.secondary_beneficiary.as_ref() {
             Self::validate_secondary_beneficiary(
@@ -1041,11 +1085,11 @@ impl EscrowGate {
         }
 
         if Self::is_zero_address(&env, &new_beneficiary) {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::ZeroAddress);
         }
 
         if new_beneficiary == record.beneficiary {
-            return Err(EscrowError::InvalidStatus);
+            return Err(EscrowError::BeneficiaryUnchanged);
         }
 
         let old_beneficiary = record.beneficiary.clone();
@@ -1173,7 +1217,7 @@ impl EscrowGate {
         }
         payer.require_auth();
         if rate_per_second <= 0 || duration == 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidStreamParams);
         }
         if !Self::is_token_whitelisted(env.clone(), token.clone()) {
             return Err(EscrowError::TokenNotWhitelisted);
@@ -1241,6 +1285,9 @@ impl EscrowGate {
                 last_withdrawn: start,
                 end_time,
                 terminated: false,
+                withdraw_delegate: None,
+                paused_at: None,
+                total_paused_secs: 0,
             },
         );
         env.storage().persistent().extend_ttl(
@@ -1262,7 +1309,14 @@ impl EscrowGate {
         Ok(stream_id)
     }
 
-    pub fn stream_withdraw(env: Env, stream_id: u64) -> Result<i128, EscrowError> {
+    /// Allows the stream beneficiary to authorize or revoke a delegate that may
+    /// trigger `stream_withdraw`. Funds always remain payable to the beneficiary.
+    pub fn set_stream_delegate(
+        env: Env,
+        stream_id: u64,
+        recipient: Address,
+        delegate: Option<Address>,
+    ) -> Result<(), EscrowError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         let key = DataKey::Stream(stream_id);
         let mut stream: EscrowStream = env
@@ -1270,8 +1324,133 @@ impl EscrowGate {
             .persistent()
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)?;
-        stream.beneficiary.require_auth();
-        let withdraw_until = env.ledger().timestamp().min(stream.end_time);
+        if recipient != stream.beneficiary {
+            return Err(EscrowError::Unauthorized);
+        }
+        recipient.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        stream.withdraw_delegate = delegate.clone();
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "stream_delegate_set"), stream_id),
+            (recipient, delegate),
+        );
+        Ok(())
+    }
+
+    /// Pauses a stream's accrual. Only the stream payer may pause it.
+    pub fn pause_stream(env: Env, stream_id: u64, caller: Address) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        if caller != stream.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        if stream.paused_at.is_some() {
+            return Err(EscrowError::StreamAlreadyPaused);
+        }
+        let now = env.ledger().timestamp();
+        if now >= stream.end_time {
+            return Err(EscrowError::UnlockTimePassed);
+        }
+        stream.paused_at = Some(now);
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events()
+            .publish((Symbol::new(&env, "stream_paused"), stream_id), now);
+        Ok(())
+    }
+
+    /// Resumes a paused stream and extends its end time by the paused interval.
+    /// Only the stream payer may resume it.
+    pub fn resume_stream(env: Env, stream_id: u64, caller: Address) -> Result<(), EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        if caller != stream.payer {
+            return Err(EscrowError::Unauthorized);
+        }
+        caller.require_auth();
+        if stream.terminated {
+            return Err(EscrowError::InvalidStatus);
+        }
+        let paused_at = stream.paused_at.ok_or(EscrowError::StreamNotPaused)?;
+        let now = env.ledger().timestamp();
+        let paused_duration = now
+            .checked_sub(paused_at)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.total_paused_secs = stream
+            .total_paused_secs
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.end_time = stream
+            .end_time
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.last_withdrawn = stream
+            .last_withdrawn
+            .checked_add(paused_duration)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        stream.paused_at = None;
+        env.storage().persistent().set(&key, &stream);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_EXTEND_TTL_THRESHOLD,
+            PERSISTENT_EXTEND_TTL_AMOUNT,
+        );
+        env.events().publish(
+            (Symbol::new(&env, "stream_resumed"), stream_id),
+            (paused_duration, stream.end_time),
+        );
+        Ok(())
+    }
+
+    pub fn stream_withdraw(env: Env, stream_id: u64, caller: Address) -> Result<i128, EscrowError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        let key = DataKey::Stream(stream_id);
+        let mut stream: EscrowStream = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(EscrowError::EscrowNotFound)?;
+        caller.require_auth();
+        let is_beneficiary = caller == stream.beneficiary;
+        let is_delegate = stream
+            .withdraw_delegate
+            .as_ref()
+            .is_some_and(|delegate| delegate == &caller);
+        if !is_beneficiary && !is_delegate {
+            return Err(EscrowError::Unauthorized);
+        }
+        let now = env.ledger().timestamp();
+        let accrual_cutoff = match stream.paused_at {
+            Some(paused_at) if paused_at < now => paused_at,
+            _ => now,
+        };
+        let withdraw_until = accrual_cutoff.min(stream.end_time);
         let elapsed = withdraw_until
             .checked_sub(stream.last_withdrawn)
             .ok_or(EscrowError::ArithmeticOverflow)?;
@@ -1308,22 +1487,27 @@ impl EscrowGate {
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)?;
         if stream.terminated {
-            return Err(EscrowError::InvalidStatus);
+            return Err(EscrowError::StreamTerminated);
         }
         if payer != stream.payer {
             return Err(EscrowError::Unauthorized);
         }
         payer.require_auth();
         let now = env.ledger().timestamp();
-        if now >= stream.end_time {
+        let effective_now = match stream.paused_at {
+            Some(paused_at) if paused_at < now => paused_at,
+            _ => now,
+        };
+        if effective_now >= stream.end_time {
             return Err(EscrowError::UnlockTimePassed);
         }
         let refund = stream
             .rate_per_second
-            .checked_mul(i128::from(stream.end_time - now))
+            .checked_mul(i128::from(stream.end_time - effective_now))
             .ok_or(EscrowError::ArithmeticOverflow)?;
-        stream.end_time = now;
+        stream.end_time = effective_now;
         stream.terminated = true;
+        stream.paused_at = None;
         env.storage().persistent().set(&key, &stream);
         env.storage().persistent().extend_ttl(
             &key,
@@ -3107,7 +3291,7 @@ impl EscrowGate {
         caller.require_auth();
 
         if extra_seconds == 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidExtension);
         }
 
         let now = env.ledger().timestamp();
@@ -4108,7 +4292,7 @@ impl EscrowGate {
                 return Err(EscrowError::InvalidBps);
             }
             if item.committed_rate.is_some_and(|rate| rate <= 0) {
-                return Err(EscrowError::ZeroAmount);
+                return Err(EscrowError::InvalidCommittedRate);
             }
             current_time
                 .checked_add(item.lock_duration)

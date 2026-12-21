@@ -24,12 +24,17 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import { createHash } from "crypto";
+import { parseHashlockBytes, verifyPreimageMatchesHashlock } from "./crypto";
 import { createEscrowEventIterator } from "./events";
 import type { EscrowEvent, WatchEscrowOptions } from "./events";
 import { validateNetworkConfig, validateRpcUrl } from "./config";
 import type { NetworkName } from "./config";
-import { escrowInitParamsToScVal } from "./encoding";
-import type { EscrowInitParamsInput } from "./encoding";
+import {
+  calculateStreamTotalAmount,
+  decodeEscrowStream,
+  escrowInitParamsToScVal,
+} from "./encoding";
+import type { EscrowInitParamsInput, EscrowStream } from "./encoding";
 import {
   disbursementCommitmentsToScVal,
   scValToEscrowsPaginated,
@@ -171,6 +176,87 @@ export interface ResolveDisputeParams {
 }
 
 /**
+ * Arguments for proposing a mutual dispute settlement through
+ * `propose_settlement_by`.
+ */
+export interface ProposeSettlementByParams {
+  /** Identifier of the funded escrow to settle (`u64`). */
+  escrowId: bigint;
+  /** Stellar account proposing the split (payer or beneficiary). */
+  caller: string;
+  /** Share awarded to the payer, in basis points from `0` to `10_000` (`u32`). */
+  payerBps: number;
+}
+
+/**
+ * Arguments for accepting a pending mutual dispute settlement through
+ * `accept_settlement_by`.
+ */
+export interface AcceptSettlementByParams {
+  /** Identifier of the escrow with a pending settlement proposal (`u64`). */
+  escrowId: bigint;
+  /** Counterparty Stellar account accepting the settlement proposal. */
+  caller: string;
+}
+
+/**
+ * Arguments for creating a recurring payment stream through `create_stream`.
+ */
+export interface CreateStreamParams {
+  /** Stellar account funding and owning the payment stream. */
+  payer: string;
+  /** Stellar account authorized to withdraw streamed funds. */
+  beneficiary: string;
+  /** Token contract address used for the stream. */
+  token: string;
+  /** Streaming rate in the token's smallest unit per second (`i128`, positive). */
+  ratePerSecond: bigint;
+  /** Stream duration in seconds (`u64`, positive). */
+  durationSeconds: bigint;
+}
+
+/**
+ * Arguments for terminating an active recurring payment stream through
+ * `terminate_stream`.
+ */
+export interface TerminateStreamParams {
+  /** Identifier of the payment stream to terminate (`u64`). */
+  streamId: bigint;
+  /** Stellar account of the stream's payer. */
+  payer: string;
+}
+
+/**
+ * Arguments for configuring an HTLC SHA-256 hashlock on a funded escrow
+ * through `set_hashlock`.
+ */
+export interface SetHashlockParams {
+  /** Identifier of the funded escrow to lock (`u64`). */
+  escrowId: bigint;
+  /** Stellar account authorized to configure the hashlock (payer or admin). */
+  caller: string;
+  /** 32-byte SHA-256 hashlock digest as 64 hex characters or 32-byte `Uint8Array`. */
+  hashlock: string | Uint8Array;
+}
+
+/**
+ * Arguments for releasing a hashlocked escrow with its secret preimage through
+ * `release_with_preimage`.
+ */
+export interface ReleaseWithPreimageParams {
+  /** Identifier of the hashlocked escrow to release (`u64`). */
+  escrowId: bigint;
+  /** Secret preimage (`Uint8Array` or UTF-8 `string`) whose SHA-256 matches the hashlock. */
+  preimage: Uint8Array | string;
+  /**
+   * Optional expected 32-byte hashlock (64-char hex or 32-byte `Uint8Array`).
+   * When supplied, the SDK verifies `SHA-256(preimage) === expectedHashlock`
+   * client-side before building the transaction.
+   */
+  expectedHashlock?: string | Uint8Array;
+}
+
+/**
  * Arguments for updating the token whitelist through `set_token_whitelist`.
  */
 export interface SetTokenWhitelistParams {
@@ -200,6 +286,25 @@ export interface EscrowRecordView {
   status: EscrowContractState;
   /** Unix timestamp, in seconds, when the escrow becomes refundable. */
   unlockTimestamp: bigint;
+}
+
+const U64_MAX = (1n << 64n) - 1n;
+const MAX_SETTLEMENT_BPS = 10_000;
+
+function assertValidU64(value: bigint, field: string): void {
+  if (typeof value !== "bigint" || value < 0n || value > U64_MAX) {
+    throw new Error(`${field} must be a non-negative u64 bigint`);
+  }
+}
+
+function assertFormattedAddress(address: string, field: string): void {
+  if (
+    typeof address !== "string" ||
+    address.trim() !== address ||
+    !isValidAddress(address)
+  ) {
+    throw new Error(`Invalid ${field} address: ${String(address)}`);
+  }
 }
 
 /**
@@ -610,6 +715,324 @@ export class EscrowGateClient {
   }
 
   /**
+   * Builds arguments for the contract's `propose_settlement_by` method.
+   *
+   * Validates `payerBps` (`0..=10_000`), `escrowId` (`u64`), and `caller`
+   * client-side before building the transaction.
+   *
+   * @param params - Escrow identifier, proposing party (`payer` or
+   *   `beneficiary`), and proposed payer share in basis points (`0..=10_000`).
+   * @returns ScVal arguments in contract call order (`[escrow_id, caller, payer_bps]`).
+   * @throws {Error} If `escrowId` is not a valid `u64`, `caller` is invalid,
+   *   or `payerBps` is not an integer between `0` and `10_000` inclusive.
+   */
+  public buildProposeSettlementByTx(
+    params: ProposeSettlementByParams
+  ): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+    assertFormattedAddress(params.caller, "caller");
+    if (
+      typeof params.payerBps !== "number" ||
+      !Number.isInteger(params.payerBps) ||
+      params.payerBps < 0 ||
+      params.payerBps > MAX_SETTLEMENT_BPS
+    ) {
+      throw new Error(
+        `payerBps must be an integer between 0 and ${MAX_SETTLEMENT_BPS} (inclusive)`
+      );
+    }
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      new Address(params.caller).toScVal(),
+      nativeToScVal(params.payerBps, { type: "u32" }),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `propose_settlement_by`.
+   *
+   * @param params - Escrow identifier, proposing party, and proposed payer
+   *   share in basis points (`0..=10_000`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public proposeSettlementBy(params: ProposeSettlementByParams): xdr.Operation {
+    return this.buildOperation(
+      "propose_settlement_by",
+      this.buildProposeSettlementByTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `accept_settlement_by` method.
+   *
+   * @param params - Escrow identifier and accepting counterparty address.
+   * @returns ScVal arguments in contract call order (`[escrow_id, caller]`).
+   * @throws {Error} If `escrowId` is not a valid `u64` or `caller` is invalid.
+   */
+  public buildAcceptSettlementByTx(
+    params: AcceptSettlementByParams
+  ): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+    assertFormattedAddress(params.caller, "caller");
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      new Address(params.caller).toScVal(),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `accept_settlement_by`.
+   *
+   * @param params - Escrow identifier and accepting counterparty address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public acceptSettlementBy(params: AcceptSettlementByParams): xdr.Operation {
+    return this.buildOperation(
+      "accept_settlement_by",
+      this.buildAcceptSettlementByTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `create_stream` method.
+   *
+   * Validates addresses, positive `ratePerSecond` (`i128`) and
+   * `durationSeconds` (`u64`), and checks `ratePerSecond * durationSeconds`
+   * against `i128` overflow client-side before building the transaction.
+   *
+   * @param params - Stream payer, beneficiary, token, per-second rate, and
+   *   duration in seconds.
+   * @returns ScVal arguments in contract call order
+   *   (`[payer, beneficiary, token, rate_per_second, duration]`).
+   * @throws {Error} If any address is invalid, rate/duration is non-positive,
+   *   or the total funded stream amount overflows `i128`.
+   */
+  public buildCreateStreamTx(params: CreateStreamParams): xdr.ScVal[] {
+    assertFormattedAddress(params.payer, "payer");
+    assertFormattedAddress(params.beneficiary, "beneficiary");
+    assertFormattedAddress(params.token, "token");
+    calculateStreamTotalAmount(params.ratePerSecond, params.durationSeconds);
+
+    return [
+      new Address(params.payer).toScVal(),
+      new Address(params.beneficiary).toScVal(),
+      new Address(params.token).toScVal(),
+      nativeToScVal(params.ratePerSecond, { type: "i128" }),
+      nativeToScVal(params.durationSeconds, { type: "u64" }),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `create_stream`.
+   *
+   * @param params - Stream payer, beneficiary, token, per-second rate, and
+   *   duration in seconds.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public createStream(params: CreateStreamParams): xdr.Operation {
+    return this.buildOperation(
+      "create_stream",
+      this.buildCreateStreamTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `stream_withdraw` method.
+   *
+   * @param streamId - Identifier of the payment stream to withdraw from (`u64`).
+   * @returns ScVal arguments containing the stream ID (`[stream_id]`).
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public buildStreamWithdrawTx(streamId: bigint): xdr.ScVal[] {
+    assertValidU64(streamId, "streamId");
+    return [nativeToScVal(streamId, { type: "u64" })];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `stream_withdraw`.
+   *
+   * @param streamId - Identifier of the payment stream to withdraw from (`u64`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public streamWithdraw(streamId: bigint): xdr.Operation {
+    return this.buildOperation(
+      "stream_withdraw",
+      this.buildStreamWithdrawTx(streamId)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `terminate_stream` method.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns ScVal arguments in contract call order (`[stream_id, payer]`).
+   * @throws {Error} If `streamId` is not a valid `u64` or `payer` is invalid.
+   */
+  public buildTerminateStreamTx(params: TerminateStreamParams): xdr.ScVal[] {
+    assertValidU64(params.streamId, "streamId");
+    assertFormattedAddress(params.payer, "payer");
+    return [
+      nativeToScVal(params.streamId, { type: "u64" }),
+      new Address(params.payer).toScVal(),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `terminate_stream`.
+   *
+   * @param params - Stream identifier and payer address.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` or `payer` is invalid.
+   */
+  public terminateStream(params: TerminateStreamParams): xdr.Operation {
+    return this.buildOperation(
+      "terminate_stream",
+      this.buildTerminateStreamTx(params)
+    );
+  }
+
+  /**
+   * Builds arguments for the contract's `get_stream` query.
+   *
+   * @param streamId - Identifier of the payment stream to read (`u64`).
+   * @returns ScVal arguments containing the stream ID (`[stream_id]`).
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public buildGetStreamTx(streamId: bigint): xdr.ScVal[] {
+    assertValidU64(streamId, "streamId");
+    return [nativeToScVal(streamId, { type: "u64" })];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `get_stream`.
+   *
+   * @param streamId - Identifier of the payment stream to read (`u64`).
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If `streamId` is not a valid `u64` bigint.
+   */
+  public getStream(streamId: bigint): xdr.Operation {
+    return this.buildOperation("get_stream", this.buildGetStreamTx(streamId));
+  }
+
+  /**
+   * Parses a raw `EscrowStream` ScVal into a validated {@link EscrowStream}.
+   *
+   * @param rawVal - Struct ScVal returned by a stream query or ledger entry.
+   * @returns Decoded {@link EscrowStream} record.
+   * @throws {Error} If `rawVal` is not a valid `EscrowStream` struct.
+   */
+  public parseEscrowStream(rawVal: xdr.ScVal): EscrowStream {
+    return decodeEscrowStream(rawVal);
+  }
+
+  /**
+   * Builds arguments for the contract's `set_hashlock` method.
+   *
+   * Validates `escrowId` (`u64`), `caller` (`Address`), and `hashlock`
+   * (exact 32-byte digest or 64-character hex) client-side before building.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte SHA-256
+   *   hashlock digest.
+   * @returns ScVal arguments in contract call order (`[escrow_id, caller, hashlock]`).
+   * @throws {Error} If `escrowId`, `caller`, or `hashlock` is invalid.
+   */
+  public buildSetHashlockTx(params: SetHashlockParams): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+    assertFormattedAddress(params.caller, "caller");
+    const hashlockBytes = parseHashlockBytes(params.hashlock);
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      new Address(params.caller).toScVal(),
+      xdr.ScVal.scvBytes(hashlockBytes),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `set_hashlock`.
+   *
+   * @param params - Escrow identifier, authorized caller, and 32-byte SHA-256
+   *   hashlock digest.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation.
+   */
+  public setHashlock(params: SetHashlockParams): xdr.Operation {
+    return this.buildOperation("set_hashlock", this.buildSetHashlockTx(params));
+  }
+
+  /**
+   * Builds arguments for the contract's `release_with_preimage` method.
+   *
+   * Validates `escrowId` (`u64`) and non-empty `preimage`, and when
+   * `expectedHashlock` is provided, verifies client-side that
+   * `SHA-256(preimage) === expectedHashlock` before building.
+   *
+   * @param params - Escrow identifier, secret preimage, and optional expected
+   *   hashlock for client-side digest verification.
+   * @returns ScVal arguments in contract call order (`[escrow_id, preimage]`).
+   * @throws {Error} If `escrowId` is invalid, `preimage` is empty/invalid, or
+   *   `expectedHashlock` is malformed or does not match `SHA-256(preimage)`.
+   */
+  public buildReleaseWithPreimageTx(
+    params: ReleaseWithPreimageParams
+  ): xdr.ScVal[] {
+    assertValidU64(params.escrowId, "escrowId");
+
+    let preimageBytes: Buffer;
+    if (typeof params.preimage === "string") {
+      if (params.preimage.length === 0) {
+        throw new Error("HTLC preimage cannot be empty");
+      }
+      preimageBytes = Buffer.from(params.preimage, "utf8");
+    } else if (params.preimage instanceof Uint8Array) {
+      if (params.preimage.length === 0) {
+        throw new Error("HTLC preimage cannot be empty");
+      }
+      preimageBytes = Buffer.from(
+        params.preimage.buffer,
+        params.preimage.byteOffset,
+        params.preimage.byteLength
+      );
+    } else {
+      throw new Error("HTLC preimage must be a Uint8Array or string");
+    }
+
+    if (params.expectedHashlock !== undefined) {
+      if (
+        !verifyPreimageMatchesHashlock(params.preimage, params.expectedHashlock)
+      ) {
+        throw new Error(
+          "Preimage SHA-256 digest does not match expectedHashlock"
+        );
+      }
+    }
+
+    return [
+      nativeToScVal(params.escrowId, { type: "u64" }),
+      xdr.ScVal.scvBytes(preimageBytes),
+    ];
+  }
+
+  /**
+   * Creates a Soroban contract invocation operation for `release_with_preimage`.
+   *
+   * @param params - Escrow identifier, secret preimage, and optional expected
+   *   hashlock for client-side verification.
+   * @returns An operation ready to be added to a `TransactionBuilder`.
+   * @throws {Error} If any parameter fails client-side validation or preimage
+   *   verification.
+   */
+  public releaseWithPreimage(params: ReleaseWithPreimageParams): xdr.Operation {
+    return this.buildOperation(
+      "release_with_preimage",
+      this.buildReleaseWithPreimageTx(params)
+    );
+  }
+
+  /**
    * Builds arguments for the contract's `set_token_whitelist` method.
    *
    * @param params - Caller, token address, and new whitelist status.
@@ -675,6 +1098,14 @@ export class EscrowGateClient {
       | "release_to_anchor"
       | "refund"
       | "resolve_dispute"
+      | "propose_settlement_by"
+      | "accept_settlement_by"
+      | "create_stream"
+      | "stream_withdraw"
+      | "terminate_stream"
+      | "get_stream"
+      | "set_hashlock"
+      | "release_with_preimage"
       | "set_token_whitelist"
       | "is_token_whitelisted"
       | "get_escrow"
@@ -1080,7 +1511,9 @@ export * from "./encoding";
 export * from "./simulation";
 export * from "./kyc";
 export * from "./polling";
+export * from "./sequence";
 export * from "./time";
 export * from "./errors";
 export * from "./batch";
 export * from "./wallets";
+export * from "./budget";

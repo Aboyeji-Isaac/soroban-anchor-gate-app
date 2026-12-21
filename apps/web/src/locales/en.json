@@ -1,0 +1,46 @@
+{
+  "locale": {
+    "label": "Language",
+    "selectorHint": "Change the dashboard language"
+  },
+  "app": {
+    "title": "SorobanAnchor Gate — Milestone Escrow & Stellar Bridge",
+    "description": "Non-custodial milestone escrow, Freighter wallet signing, and automated off-chain anchor settlement bridge on Stellar.",
+    "skipToContent": "Skip to main content"
+  },
+  "nav": {
+    "primary": "Primary",
+    "dashboard": "Dashboard",
+    "dashboardDescription": "Deposit & manage escrows",
+    "create": "Create Escrow",
+    "createDescription": "Step-by-step escrow wizard",
+    "disputes": "Disputes",
+    "disputesDescription": "Evidence & arbitration"
+  },
+  "wallet": {
+    "connect": "Connect Freighter",
+    "connecting": "Connecting...",
+    "connected": "Connected wallet {address}"
+  },
+  "dashboard": {
+    "network": "Stellar Testnet",
+    "contractFee": "Contract Fee: {bps} BPS ({percent}%)",
+    "heading": "Soroban Anchor Gate & Escrow Bridge",
+    "tagline": "Create • Manage • Track • Settle Escrows on Stellar",
+    "authoritativeContract": "Authoritative Contract:",
+    "contractLinkLabel": "View authoritative contract {contractId} on Stellar Expert (opens in new tab)",
+    "highlights": {
+      "walletTitle": "Freighter Wallet",
+      "walletSubtitle": "Verified Onchain",
+      "escrowTitle": "Escrow Management",
+      "escrowSubtitle": "Simple & Secure",
+      "transparencyTitle": "Onchain Transparency",
+      "transparencySubtitle": "Real-Time Data"
+    },
+    "tabs": {
+      "regionLabel": "Escrow workspace mode",
+      "create": "Deposit Milestone Escrow",
+      "manage": "Manage Escrow (Release / Refund / Dispute)"
+    }
+  }
+}
