@@ -13,8 +13,8 @@ use crate::types::{
     SwapRoute, VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
-    contract, contractclient, contractimpl, symbol_short, token, xdr::ToXdr, Address, Bytes,
-    BytesN, Env, IntoVal, Symbol, Val, Vec,
+    contract, contractclient, contractimpl, panic_with_error, symbol_short, token, xdr::ToXdr,
+    Address, Bytes, BytesN, Env, IntoVal, Symbol, Val, Vec,
 };
 
 const BPS_DIVISOR: i128 = 10_000;
@@ -184,7 +184,7 @@ impl EscrowGate {
             .ok_or(EscrowError::NotInitialized)?;
         let execution_rate = RateOracleClient::new(env, &oracle).get_rate(&record.token);
         if execution_rate <= 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidOracleRate);
         }
         let difference = if execution_rate >= committed_rate {
             execution_rate
@@ -514,7 +514,7 @@ impl EscrowGate {
         }
         let len = transfers.len();
         for idx in 0..len {
-            let (k1, k2, existing) = transfers.get(idx).unwrap();
+            let (k1, k2, existing) = transfers.get(idx).ok_or(EscrowError::StorageCorrupted)?;
             if k1 == *first && k2 == *second {
                 let updated = existing
                     .checked_add(delta)
@@ -535,7 +535,9 @@ impl EscrowGate {
     ) -> (i128, i128) {
         let len = balances.len();
         for idx in 0..len {
-            let (tok, remaining) = balances.get(idx).unwrap();
+            let (tok, remaining) = balances
+                .get(idx)
+                .unwrap_or_else(|| panic_with_error!(env, EscrowError::StorageCorrupted));
             if tok == *token {
                 return if remaining < requested {
                     let deficit = requested - remaining;
@@ -623,10 +625,10 @@ impl EscrowGate {
         // callers, or non-funded states before mutating state or moving funds.
         let mut records: Vec<(u64, EscrowRecord)> = Vec::new(&env);
         for i in 0..count {
-            let escrow_id = escrow_ids.get(i).unwrap();
+            let escrow_id = escrow_ids.get(i).ok_or(EscrowError::StorageCorrupted)?;
             for j in 0..i {
-                if escrow_ids.get(j).unwrap() == escrow_id {
-                    return Err(EscrowError::InvalidStatus);
+                if escrow_ids.get(j).ok_or(EscrowError::StorageCorrupted)? == escrow_id {
+                    return Err(EscrowError::DuplicateEscrowId);
                 }
             }
 
@@ -952,7 +954,7 @@ impl EscrowGate {
             return Err(EscrowError::InvalidBps);
         }
         if params.committed_rate.is_some_and(|rate| rate <= 0) {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidCommittedRate);
         }
         if let Some(secondary) = params.secondary_beneficiary.as_ref() {
             Self::validate_secondary_beneficiary(
@@ -1041,11 +1043,11 @@ impl EscrowGate {
         }
 
         if Self::is_zero_address(&env, &new_beneficiary) {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::ZeroAddress);
         }
 
         if new_beneficiary == record.beneficiary {
-            return Err(EscrowError::InvalidStatus);
+            return Err(EscrowError::BeneficiaryUnchanged);
         }
 
         let old_beneficiary = record.beneficiary.clone();
@@ -1173,7 +1175,7 @@ impl EscrowGate {
         }
         payer.require_auth();
         if rate_per_second <= 0 || duration == 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidStreamParams);
         }
         if !Self::is_token_whitelisted(env.clone(), token.clone()) {
             return Err(EscrowError::TokenNotWhitelisted);
@@ -1308,7 +1310,7 @@ impl EscrowGate {
             .get(&key)
             .ok_or(EscrowError::EscrowNotFound)?;
         if stream.terminated {
-            return Err(EscrowError::InvalidStatus);
+            return Err(EscrowError::StreamTerminated);
         }
         if payer != stream.payer {
             return Err(EscrowError::Unauthorized);
@@ -3107,7 +3109,7 @@ impl EscrowGate {
         caller.require_auth();
 
         if extra_seconds == 0 {
-            return Err(EscrowError::ZeroAmount);
+            return Err(EscrowError::InvalidExtension);
         }
 
         let now = env.ledger().timestamp();
@@ -4108,7 +4110,7 @@ impl EscrowGate {
                 return Err(EscrowError::InvalidBps);
             }
             if item.committed_rate.is_some_and(|rate| rate <= 0) {
-                return Err(EscrowError::ZeroAmount);
+                return Err(EscrowError::InvalidCommittedRate);
             }
             current_time
                 .checked_add(item.lock_duration)
