@@ -1511,6 +1511,7 @@ export * from "./encoding";
 export * from "./simulation";
 export * from "./kyc";
 export * from "./polling";
+export * from "./sequence";
 export * from "./time";
 export * from "./errors";
 export * from "./batch";
