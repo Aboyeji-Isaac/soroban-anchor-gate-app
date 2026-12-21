@@ -1,0 +1,46 @@
+{
+  "locale": {
+    "label": "Langue",
+    "selectorHint": "Changer la langue du tableau de bord"
+  },
+  "app": {
+    "title": "SorobanAnchor Gate — Séquestre par jalons et passerelle Stellar",
+    "description": "Séquestre par jalons non dépositaire, signature avec le portefeuille Freighter et passerelle de règlement automatisée avec des anchors hors chaîne sur Stellar.",
+    "skipToContent": "Aller au contenu principal"
+  },
+  "nav": {
+    "primary": "Principal",
+    "dashboard": "Tableau de bord",
+    "dashboardDescription": "Déposer et gérer les séquestres",
+    "create": "Créer un séquestre",
+    "createDescription": "Assistant de séquestre étape par étape",
+    "disputes": "Litiges",
+    "disputesDescription": "Preuves et arbitrage"
+  },
+  "wallet": {
+    "connect": "Connecter Freighter",
+    "connecting": "Connexion...",
+    "connected": "Portefeuille connecté {address}"
+  },
+  "dashboard": {
+    "network": "Réseau de test Stellar",
+    "contractFee": "Frais du contrat : {bps} BPS ({percent} %)",
+    "heading": "Soroban Anchor Gate et passerelle de séquestre",
+    "tagline": "Créer • Gérer • Suivre • Régler des séquestres sur Stellar",
+    "authoritativeContract": "Contrat faisant autorité :",
+    "contractLinkLabel": "Voir le contrat faisant autorité {contractId} sur Stellar Expert (s'ouvre dans un nouvel onglet)",
+    "highlights": {
+      "walletTitle": "Portefeuille Freighter",
+      "walletSubtitle": "Vérifié sur la chaîne",
+      "escrowTitle": "Gestion des séquestres",
+      "escrowSubtitle": "Simple et sécurisée",
+      "transparencyTitle": "Transparence sur la chaîne",
+      "transparencySubtitle": "Données en temps réel"
+    },
+    "tabs": {
+      "regionLabel": "Mode de l'espace de travail de séquestre",
+      "create": "Déposer un séquestre par jalons",
+      "manage": "Gérer le séquestre (libérer / rembourser / contester)"
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "locale": {
+    "label": "Idioma",
+    "selectorHint": "Cambiar el idioma del panel"
+  },
+  "app": {
+    "title": "SorobanAnchor Gate — Custodia por hitos y puente Stellar",
+    "description": "Custodia por hitos sin custodia de fondos, firma con la billetera Freighter y puente automatizado de liquidación con anchors fuera de la cadena en Stellar.",
+    "skipToContent": "Saltar al contenido principal"
+  },
+  "nav": {
+    "primary": "Principal",
+    "dashboard": "Panel",
+    "dashboardDescription": "Depositar y gestionar custodias",
+    "create": "Crear custodia",
+    "createDescription": "Asistente de custodia paso a paso",
+    "disputes": "Disputas",
+    "disputesDescription": "Pruebas y arbitraje"
+  },
+  "wallet": {
+    "connect": "Conectar Freighter",
+    "connecting": "Conectando...",
+    "connected": "Billetera conectada {address}"
+  },
+  "dashboard": {
+    "network": "Red de prueba de Stellar",
+    "contractFee": "Comisión del contrato: {bps} BPS ({percent} %)",
+    "heading": "Soroban Anchor Gate y puente de custodia",
+    "tagline": "Crea • Gestiona • Supervisa • Liquida custodias en Stellar",
+    "authoritativeContract": "Contrato autoritativo:",
+    "contractLinkLabel": "Ver el contrato autoritativo {contractId} en Stellar Expert (se abre en una pestaña nueva)",
+    "highlights": {
+      "walletTitle": "Billetera Freighter",
+      "walletSubtitle": "Verificada en la cadena",
+      "escrowTitle": "Gestión de custodias",
+      "escrowSubtitle": "Sencilla y segura",
+      "transparencyTitle": "Transparencia en la cadena",
+      "transparencySubtitle": "Datos en tiempo real"
+    },
+    "tabs": {
+      "regionLabel": "Modo del espacio de trabajo de custodia",
+      "create": "Depositar custodia por hitos",
+      "manage": "Gestionar custodia (liberar / reembolsar / disputar)"
+    }
+  }
+}
