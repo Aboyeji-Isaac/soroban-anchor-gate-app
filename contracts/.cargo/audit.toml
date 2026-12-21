@@ -1,0 +1,40 @@
+# cargo-audit configuration for the Soroban escrow contract.
+#
+# `cargo audit` fails the CI dependency gate on any RustSec advisory affecting
+# contracts/Cargo.lock. The advisories listed below are the ones already
+# present when the gate was introduced (issue #155) and are accepted for the
+# reasons recorded against each. Anything not listed here blocks the merge.
+#
+# Re-check with:
+#   cd contracts && cargo audit
+
+[advisories]
+ignore = [
+  # crypto-bigint 0.5.5 — timing variability in operations intended to be
+  # constant-time. Patched in >= 0.7.6.
+  #
+  # Reached only through soroban-env-host, which this crate pulls in through
+  # the `testutils` feature of its soroban-sdk *dev*-dependency. It is not in
+  # the deployed artifact's dependency graph; verified with:
+  #   cargo tree --edges normal --target wasm32-unknown-unknown
+  # which lists 131 crates and none of crypto-bigint, elliptic-curve or
+  # soroban-env-host. The fix requires soroban-sdk to move off the 0.5 line,
+  # so it cannot be applied from this repository.
+  "RUSTSEC-2026-0387",
+
+  # curve25519-dalek 4.1.3 — scalar multiplication arithmetic bug in the
+  # AVX-512 backend. Patched in >= 5.1.0.
+  #
+  # Same reasoning: reached only via soroban-env-host and the soroban-sdk
+  # dev-dependency, absent from the wasm release graph, and pinned by
+  # soroban-sdk 22.x. The AVX-512 backend also requires x86-64 host hardware,
+  # which the wasm32-unknown-unknown contract target never uses.
+  "RUSTSEC-2026-0620",
+]
+
+# Unmaintained and yanked crates are reported but do not fail the build: they
+# are a maintenance signal, not an exploitable vulnerability, and the ones
+# currently flagged (chrono, derivative, paste) are all transitive through
+# soroban-sdk.
+informational_warnings = ["unmaintained", "unsound"]
+severity_threshold = "low"

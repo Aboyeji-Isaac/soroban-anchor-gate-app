@@ -1,0 +1,40 @@
+# Pre-existing reachable Go advisories in the relay's dependency tree.
+#
+# Every ID below was already present before the dependency vulnerability gate
+# was added (issue #155). The gate blocks any advisory that is NOT listed here,
+# so a pull request cannot introduce a new one; it also fails if an entry here
+# stops being reachable, so this list can only shrink.
+#
+# None of these are fixable within the scope of the CI issue that introduced
+# the gate: each needs a minor-version bump of a relay dependency, and the
+# resulting module graph requires a newer Go toolchain than the `go 1.22.7`
+# this module declares. That upgrade belongs in its own change, with the relay
+# test suite and the `go-relay-checks` job updated together.
+#
+# Generated with:
+#   cd services/relay && govulncheck ./...
+# Re-check with:
+#   bash scripts/ci/govulncheck_gate.sh
+#
+# Format: one OSV ID per line; `#` starts a comment.
+
+# golang.org/x/net v0.33.0 -> fixed in v0.60.0 / v0.64.0
+GO-2026-6603
+GO-2026-6611
+GO-2026-6612
+GO-2026-6617
+GO-2026-7052
+
+# go.opentelemetry.io/otel* v1.28.0 -> fixed in v1.33.0 - v1.47.0
+GO-2026-4394
+GO-2026-4985
+GO-2026-6505
+GO-2026-6616
+GO-2026-6975
+
+# google.golang.org/grpc v1.68.1 -> fixed in v1.82.1 / v1.83.1
+GO-2026-6061
+GO-2026-6348
+
+# github.com/klauspost/compress v1.17.9 -> fixed in v1.20.2
+GO-2026-6865

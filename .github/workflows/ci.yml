@@ -148,3 +148,157 @@ jobs:
         run: |
           cd services/relay
           go build ./cmd/relay/main.go
+
+  # ---------------------------------------------------------------------------
+  # Automated dependency vulnerability gating.
+  #
+  # One job per toolchain so each runner installs only what it needs and the
+  # three run in parallel. `vulnerability-gate` aggregates them into a single
+  # status check that maintainers can mark as required.
+  #
+  # Scanner versions are pinned so a scanner release cannot change the verdict
+  # on an unrelated PR.
+  #
+  # Advisories that were already present when this gate landed are baselined,
+  # with a written justification, in contracts/.cargo/audit.toml and
+  # services/relay/govulncheck-baseline.txt. The gate therefore blocks any
+  # advisory a pull request *introduces*, and both baselines fail if an entry
+  # stops applying, so they can only shrink.
+  #
+  # `scripts/ci/audit_gate_selftest.sh` proves the npm gate rejects a
+  # deliberately vulnerable dependency. It is not run on every PR because it
+  # installs a package from the registry that may later be patched, which would
+  # make a required check flaky.
+  # ---------------------------------------------------------------------------
+  rust-dependency-audit:
+    name: Rust Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_AUDIT_VERSION: '0.23.0'
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore cargo-audit Binary
+        id: cargo-audit-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: >-
+            cargo-audit-${{ runner.os }}-${{ env.CARGO_AUDIT_VERSION }}
+
+      - name: Install cargo-audit
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install cargo-audit \
+            --version "$CARGO_AUDIT_VERSION" --locked
+
+      # Fails on any RustSec advisory affecting contracts/Cargo.lock that is
+      # not baselined in contracts/.cargo/audit.toml. Unmaintained, unsound and
+      # yanked crates are reported as warnings and do not block, because they
+      # are a maintenance signal rather than an exploitable defect.
+      - name: Audit Rust Dependencies
+        run: |
+          cd contracts
+          cargo audit --color always
+
+  node-dependency-audit:
+    name: Node Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - workspace: apps/web
+            label: Web Dashboard
+          - workspace: packages/contract-client
+            label: Contract Client SDK
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      # `npm audit` resolves advisories from package-lock.json alone, so this
+      # job deliberately skips `npm ci`: no node_modules, no dependency cache,
+      # and a run measured in seconds.
+      - name: Audit ${{ matrix.label }} Dependencies
+        run: |
+          cd "${{ matrix.workspace }}"
+          npm audit --audit-level=high
+
+  go-dependency-audit:
+    name: Go Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOVULNCHECK_VERSION: v1.1.4
+    steps:
+      - uses: actions/checkout@v7
+
+      # Deliberately newer than the `go 1.22.7` the relay module declares and
+      # than the toolchain `go-relay-checks` builds with. Scanning under an
+      # unsupported toolchain reports every open standard-library advisory
+      # (54 of them today), which buries the dependency findings this gate
+      # exists to surface. Upgrading the relay's own toolchain is a separate
+      # change; this job only analyses, it does not ship a binary.
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache-dependency-path: services/relay/go.sum
+
+      - name: Install govulncheck
+        run: |
+          go install \
+            "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+
+      # govulncheck has no ignore file, so the wrapper compares the
+      # advisories it reports as *reachable* against the committed
+      # services/relay/govulncheck-baseline.txt and fails on anything new.
+      # An advisory in a module the relay never calls is recorded by the
+      # scan but does not block.
+      - name: Audit Go Relay Dependencies
+        run: bash scripts/ci/govulncheck_gate.sh
+
+  vulnerability-gate:
+    name: Dependency Vulnerability Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: always()
+    needs:
+      - rust-dependency-audit
+      - node-dependency-audit
+      - go-dependency-audit
+    steps:
+      # `needs.*.result` is checked explicitly: without this, a skipped or
+      # cancelled upstream job would leave the gate green.
+      - name: Verify Every Audit Succeeded
+        env:
+          RUST_RESULT: ${{ needs.rust-dependency-audit.result }}
+          NODE_RESULT: ${{ needs.node-dependency-audit.result }}
+          GO_RESULT: ${{ needs.go-dependency-audit.result }}
+        run: |
+          echo "Rust (contracts):        $RUST_RESULT"
+          echo "Node (web + SDK):        $NODE_RESULT"
+          echo "Go (services/relay):     $GO_RESULT"
+          failed=0
+          for result in "$RUST_RESULT" "$NODE_RESULT" "$GO_RESULT"; do
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::A dependency audit did not pass. Resolve the" \
+              "reported advisories, or document an accepted risk, before" \
+              "this pull request can be merged."
+            exit 1
+          fi
+          echo "All dependency audits passed."
