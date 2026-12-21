@@ -116,14 +116,24 @@ export enum ContractErrorCode {
   StakeCooldownNotMet = 37,
   /** No stake record exists for the anchor. */
   NoStakeFound = 38,
-  /** New escrow creation is halted by the emergency circuit breaker. */
-  ContractPaused = 39,
-  /** Emergency pause duration is zero or exceeds the 72-hour maximum. */
-  InvalidPauseDuration = 40,
-  /** Escrow amount is below the per-token minimum floor. */
-  BelowMinimumAmount = 41,
-  /** Minimum escrow amount floor is negative. */
-  InvalidMinAmount = 42,
+  /** The same escrow ID appears more than once in a batch request. */
+  DuplicateEscrowId = 39,
+  /** The rate oracle returned a zero or negative execution rate. */
+  InvalidOracleRate = 40,
+  /** A committed FX rate was supplied but is zero or negative. */
+  InvalidCommittedRate = 41,
+  /** A required address argument is the all-zero placeholder address. */
+  ZeroAddress = 42,
+  /** The new beneficiary is identical to the current beneficiary. */
+  BeneficiaryUnchanged = 43,
+  /** A payment stream was created with a non-positive rate or zero duration. */
+  InvalidStreamParams = 44,
+  /** The payment stream has already been terminated. */
+  StreamTerminated = 45,
+  /** An unlock-time extension of zero seconds was requested. */
+  InvalidExtension = 46,
+  /** An internal storage collection was read out of bounds, indicating corrupted state. */
+  StorageCorrupted = 47,
 }
 
 /**
@@ -422,31 +432,67 @@ export const CONTRACT_ERROR_DEFINITIONS: readonly ContractErrorDefinition[] = [
       "Stake collateral with anchorStake before attempting to slash or unstake.",
   },
   {
-    code: ContractErrorCode.ContractPaused,
-    name: "ContractPaused",
-    description:
-      "New escrow creation is halted by the emergency circuit breaker.",
+    code: ContractErrorCode.DuplicateEscrowId,
+    name: "DuplicateEscrowId",
+    description: "The same escrow ID appears more than once in a batch request.",
     remediation:
-      "Wait for the pause to auto-expire (maximum 72 hours) or ask an admin to unpause, then retry. Refunds and releases remain available.",
+      "Remove duplicate escrow IDs from the batch so each escrow is listed once.",
   },
   {
-    code: ContractErrorCode.InvalidPauseDuration,
-    name: "InvalidPauseDuration",
-    description: "Emergency pause duration is outside 1..=259200 seconds.",
-    remediation: "Supply a duration between 1 second and 72 hours.",
-  },
-  {
-    code: ContractErrorCode.BelowMinimumAmount,
-    name: "BelowMinimumAmount",
-    description: "Escrow amount is below the per-token minimum floor.",
+    code: ContractErrorCode.InvalidOracleRate,
+    name: "InvalidOracleRate",
+    description: "The rate oracle returned a zero or negative execution rate.",
     remediation:
-      "Increase the amount to at least the floor returned by getMinTokenAmount, or ask an admin to lower it.",
+      "Check the rate oracle feed for the escrow token and retry once it reports a positive rate.",
   },
   {
-    code: ContractErrorCode.InvalidMinAmount,
-    name: "InvalidMinAmount",
-    description: "Minimum escrow amount floor is negative.",
-    remediation: "Supply a non-negative floor; 0 disables it.",
+    code: ContractErrorCode.InvalidCommittedRate,
+    name: "InvalidCommittedRate",
+    description: "A committed FX rate was supplied but is zero or negative.",
+    remediation:
+      "Provide a strictly positive committed rate, or omit it to disable rate locking.",
+  },
+  {
+    code: ContractErrorCode.ZeroAddress,
+    name: "ZeroAddress",
+    description: "A required address argument is the all-zero placeholder address.",
+    remediation:
+      "Supply a real Stellar account or contract address instead of the zero address.",
+  },
+  {
+    code: ContractErrorCode.BeneficiaryUnchanged,
+    name: "BeneficiaryUnchanged",
+    description: "The new beneficiary is identical to the current beneficiary.",
+    remediation:
+      "Provide a different beneficiary address, or skip the update.",
+  },
+  {
+    code: ContractErrorCode.InvalidStreamParams,
+    name: "InvalidStreamParams",
+    description: "A payment stream was created with a non-positive rate or zero duration.",
+    remediation:
+      "Use a positive per-second rate and a non-zero stream duration.",
+  },
+  {
+    code: ContractErrorCode.StreamTerminated,
+    name: "StreamTerminated",
+    description: "The payment stream has already been terminated.",
+    remediation:
+      "Query the stream state; terminated streams cannot be withdrawn from or cancelled again.",
+  },
+  {
+    code: ContractErrorCode.InvalidExtension,
+    name: "InvalidExtension",
+    description: "An unlock-time extension of zero seconds was requested.",
+    remediation:
+      "Request a positive number of seconds when extending the escrow lock.",
+  },
+  {
+    code: ContractErrorCode.StorageCorrupted,
+    name: "StorageCorrupted",
+    description: "An internal storage collection was read out of bounds, indicating corrupted state.",
+    remediation:
+      "Report the transaction hash to the protocol maintainers; this indicates an internal invariant violation.",
   },
 ];
 
@@ -939,10 +985,15 @@ export function contractErrorFromCode(
     case ContractErrorCode.InsufficientStake:
     case ContractErrorCode.StakeCooldownNotMet:
     case ContractErrorCode.NoStakeFound:
-    case ContractErrorCode.ContractPaused:
-    case ContractErrorCode.InvalidPauseDuration:
-    case ContractErrorCode.BelowMinimumAmount:
-    case ContractErrorCode.InvalidMinAmount:
+    case ContractErrorCode.DuplicateEscrowId:
+    case ContractErrorCode.InvalidOracleRate:
+    case ContractErrorCode.InvalidCommittedRate:
+    case ContractErrorCode.ZeroAddress:
+    case ContractErrorCode.BeneficiaryUnchanged:
+    case ContractErrorCode.InvalidStreamParams:
+    case ContractErrorCode.StreamTerminated:
+    case ContractErrorCode.InvalidExtension:
+    case ContractErrorCode.StorageCorrupted:
       return new ContractError(CONTRACT_ERROR_CATALOG[code as ContractErrorCode], details);
     default:
       return new UnknownContractError(code, details);

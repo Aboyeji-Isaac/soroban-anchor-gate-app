@@ -171,6 +171,12 @@ func realMain(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
+	case dlqSubcommand:
+		if err := runDLQ(args[1:], stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "relay-cli %s: %v\n", dlqSubcommand, err)
+			return 1
+		}
+		return 0
 	case "help", "-h", "--help":
 		writeUsage(stdout)
 		return 0
@@ -257,9 +263,12 @@ func writeUsage(w io.Writer) {
 
 Usage:
   relay-cli report --date=YYYY-MM-DD [--format=csv|json] [--input=PATH] [--output=PATH] [--tolerance=0.005]
+  relay-cli dlq list [--status=pending|replayed|all] [--limit=100] [--format=table|json]
+  relay-cli dlq retry --id=ID [--anchor-url=URL]
 
 Commands:
   report    Export and verify the settled escrow reconciliation report for one UTC day.
+  dlq       Inspect and replay dead-lettered anchor payouts (requires DATABASE_URL).
 
 Report flags:
   --date       Settlement date to export (required, YYYY-MM-DD, UTC).
