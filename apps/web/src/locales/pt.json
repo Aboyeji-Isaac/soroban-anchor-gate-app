@@ -1,0 +1,46 @@
+{
+  "locale": {
+    "label": "Idioma",
+    "selectorHint": "Alterar o idioma do painel"
+  },
+  "app": {
+    "title": "SorobanAnchor Gate — Custódia por marcos e ponte Stellar",
+    "description": "Custódia por marcos sem custódia de fundos, assinatura com a carteira Freighter e ponte automatizada de liquidação com anchors fora da cadeia na Stellar.",
+    "skipToContent": "Ir para o conteúdo principal"
+  },
+  "nav": {
+    "primary": "Principal",
+    "dashboard": "Painel",
+    "dashboardDescription": "Depositar e gerir custódias",
+    "create": "Criar custódia",
+    "createDescription": "Assistente de custódia passo a passo",
+    "disputes": "Disputas",
+    "disputesDescription": "Provas e arbitragem"
+  },
+  "wallet": {
+    "connect": "Ligar a Freighter",
+    "connecting": "A ligar...",
+    "connected": "Carteira ligada {address}"
+  },
+  "dashboard": {
+    "network": "Rede de teste da Stellar",
+    "contractFee": "Taxa do contrato: {bps} BPS ({percent} %)",
+    "heading": "Soroban Anchor Gate e ponte de custódia",
+    "tagline": "Criar • Gerir • Acompanhar • Liquidar custódias na Stellar",
+    "authoritativeContract": "Contrato autoritativo:",
+    "contractLinkLabel": "Ver o contrato autoritativo {contractId} no Stellar Expert (abre num novo separador)",
+    "highlights": {
+      "walletTitle": "Carteira Freighter",
+      "walletSubtitle": "Verificada na cadeia",
+      "escrowTitle": "Gestão de custódias",
+      "escrowSubtitle": "Simples e segura",
+      "transparencyTitle": "Transparência na cadeia",
+      "transparencySubtitle": "Dados em tempo real"
+    },
+    "tabs": {
+      "regionLabel": "Modo do espaço de trabalho de custódia",
+      "create": "Depositar custódia por marcos",
+      "manage": "Gerir custódia (libertar / reembolsar / disputar)"
+    }
+  }
+}
