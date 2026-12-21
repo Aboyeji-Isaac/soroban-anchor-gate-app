@@ -100,6 +100,22 @@ export enum ContractErrorCode {
   HashlockNotSet = 29,
   /** The escrow's secondary beneficiary is not registered. */
   SecondaryBeneficiaryNotFound = 30,
+  /** The supplied KYC signature is invalid. */
+  InvalidKycSignature = 31,
+  /** The KYC attestation has expired. */
+  KycAttestationExpired = 32,
+  /** No KYC attestation has been recorded for the user. */
+  KycNotVerified = 33,
+  /** The cross-currency swap could not be completed. */
+  SwapFailed = 34,
+  /** The swap result fell below the configured slippage limit. */
+  SlippageExceeded = 35,
+  /** The anchor's staked collateral is insufficient. */
+  InsufficientStake = 36,
+  /** The anchor stake cooldown period has not elapsed. */
+  StakeCooldownNotMet = 37,
+  /** No stake record exists for the anchor. */
+  NoStakeFound = 38,
 }
 
 /**
@@ -340,6 +356,62 @@ export const CONTRACT_ERROR_DEFINITIONS: readonly ContractErrorDefinition[] = [
     description: "The escrow's secondary beneficiary is not registered.",
     remediation:
       "Register a secondary beneficiary on the escrow before relying on fallback routing.",
+  },
+  {
+    code: ContractErrorCode.InvalidKycSignature,
+    name: "InvalidKycSignature",
+    description: "The supplied KYC signature is invalid.",
+    remediation:
+      "Verify the oracle private key, profile hash, and attestation timestamp, then resubmit the KYC attestation.",
+  },
+  {
+    code: ContractErrorCode.KycAttestationExpired,
+    name: "KycAttestationExpired",
+    description: "The KYC attestation has expired or is stale.",
+    remediation:
+      "Request a fresh KYC attestation within the 24-hour validity window and retry verification.",
+  },
+  {
+    code: ContractErrorCode.KycNotVerified,
+    name: "KycNotVerified",
+    description: "No KYC attestation has been recorded for the user.",
+    remediation:
+      "Complete KYC verification with a trusted oracle before invoking this operation.",
+  },
+  {
+    code: ContractErrorCode.SwapFailed,
+    name: "SwapFailed",
+    description: "The cross-currency swap could not be completed.",
+    remediation:
+      "Check the swap route, token path, and contract state, then retry the swap.",
+  },
+  {
+    code: ContractErrorCode.SlippageExceeded,
+    name: "SlippageExceeded",
+    description: "The swap result fell below the configured slippage limit.",
+    remediation:
+      "Increase minReturnAmount tolerance or retry when market conditions improve.",
+  },
+  {
+    code: ContractErrorCode.InsufficientStake,
+    name: "InsufficientStake",
+    description: "The anchor's staked collateral is insufficient.",
+    remediation:
+      "Stake additional collateral with anchorStake before retrying the operation.",
+  },
+  {
+    code: ContractErrorCode.StakeCooldownNotMet,
+    name: "StakeCooldownNotMet",
+    description: "The anchor stake cooldown period has not elapsed.",
+    remediation:
+      "Wait for the 14-day cooldown to elapse before unstaking collateral.",
+  },
+  {
+    code: ContractErrorCode.NoStakeFound,
+    name: "NoStakeFound",
+    description: "No stake record exists for the anchor.",
+    remediation:
+      "Stake collateral with anchorStake before attempting to slash or unstake.",
   },
 ];
 
@@ -824,6 +896,15 @@ export function contractErrorFromCode(
       return new HashlockNotSetError(details);
     case ContractErrorCode.SecondaryBeneficiaryNotFound:
       return new SecondaryBeneficiaryNotFoundError(details);
+    case ContractErrorCode.InvalidKycSignature:
+    case ContractErrorCode.KycAttestationExpired:
+    case ContractErrorCode.KycNotVerified:
+    case ContractErrorCode.SwapFailed:
+    case ContractErrorCode.SlippageExceeded:
+    case ContractErrorCode.InsufficientStake:
+    case ContractErrorCode.StakeCooldownNotMet:
+    case ContractErrorCode.NoStakeFound:
+      return new ContractError(CONTRACT_ERROR_CATALOG[code as ContractErrorCode], details);
     default:
       return new UnknownContractError(code, details);
   }
