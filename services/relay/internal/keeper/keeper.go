@@ -3,7 +3,7 @@ package keeper
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,9 +19,12 @@ import (
 
 	"github.com/soroban-anchor-gate/relay/internal/store"
 	"github.com/soroban-anchor-gate/relay/internal/telemetry"
+	"github.com/soroban-anchor-gate/relay/internal/tx"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 )
+
+const defaultRPCTimeout = 10 * time.Second
 
 // Keeper is an autonomous routine that periodically queries for expired escrows
 // and submits claim_refund transactions to Soroban on behalf of beneficiaries.
@@ -30,6 +33,7 @@ type Keeper struct {
 	contractID             string
 	eventStore             store.IdempotencyStore
 	signer                 Signer
+	httpClient             *http.Client
 	cycleInterval          time.Duration
 	maxSubmissionsPerCycle int
 	logger                 *slog.Logger
@@ -65,6 +69,7 @@ func NewKeeper(rpcURL, contractID string, eventStore store.IdempotencyStore, sig
 		contractID:             contractID,
 		eventStore:             eventStore,
 		signer:                 signer,
+		httpClient:             &http.Client{Timeout: defaultRPCTimeout},
 		cycleInterval:          30 * time.Second,
 		maxSubmissionsPerCycle: 5,
 		shutdown:               make(chan struct{}),
@@ -96,6 +101,30 @@ func WithLogger(l *slog.Logger) KeeperOption {
 }
 func WithMetrics(m *telemetry.Metrics) KeeperOption {
 	return func(k *Keeper) { k.metrics = m }
+}
+
+// WithHTTPClient configures a custom HTTP client for RPC calls.
+// If client has no explicit Timeout set, defaultRPCTimeout is applied.
+func WithHTTPClient(client *http.Client) KeeperOption {
+	return func(k *Keeper) {
+		if client == nil {
+			return
+		}
+		if client.Timeout <= 0 {
+			cloned := *client
+			cloned.Timeout = defaultRPCTimeout
+			k.httpClient = &cloned
+			return
+		}
+		k.httpClient = client
+	}
+}
+
+func (k *Keeper) clientOrDefault() *http.Client {
+	if k.httpClient == nil {
+		return &http.Client{Timeout: defaultRPCTimeout}
+	}
+	return k.httpClient
 }
 
 // Start begins the keeper main loop.
@@ -478,7 +507,7 @@ func (k *Keeper) getLatestLedger(ctx context.Context) (uint32, error) {
 		return 0, fmt.Errorf("create request error: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := k.clientOrDefault().Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("RPC HTTP error: %w", err)
 	}
@@ -486,6 +515,9 @@ func (k *Keeper) getLatestLedger(ctx context.Context) (uint32, error) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return 0, fmt.Errorf("read body error: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("RPC HTTP status %d: %s", resp.StatusCode, string(body))
 	}
 	var result struct {
 		Result struct {
@@ -505,36 +537,50 @@ func (k *Keeper) getLatestLedger(ctx context.Context) (uint32, error) {
 	return result.Result.Sequence, nil
 }
 
-// buildClaimRefundTransaction builds a claim_refund transaction XDR for the given escrow.
+// buildClaimRefundTransaction builds a base64-encoded Soroban claim_refund
+// invoke-host-function TransactionV1Envelope XDR for the given escrow.
 func (k *Keeper) buildClaimRefundTransaction(escrow *EscrowState, latestLedger uint32) (string, error) {
-	// Build minimal XDR for claim_refund with escrow_id
-	// escrow_id as big-endian u64 (8 bytes)
-	escrowIDBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(escrowIDBytes, escrow.EscrowID)
+	if escrow == nil {
+		return "", errors.New("escrow state must not be nil")
+	}
+	if k.signer == nil {
+		return "", errors.New("keeper signer must not be nil")
+	}
 
-	// ScvU64: discriminator 5 + 8 bytes
-	// ScvVec wrapper with 1 element: discriminator 16 + 4-byte length + 1 element
-	vecDisc := []byte{0x10, 0x00, 0x00, 0x00}  // ScvVec discriminator
-	vecLen := []byte{0x00, 0x00, 0x00, 0x01}   // 1 element
-	elemDisc := []byte{0x05, 0x00, 0x00, 0x00} // ScvU64 discriminator
+	ctx, cancel := context.WithTimeout(context.Background(), defaultRPCTimeout)
+	defer cancel()
 
-	innerVec := append(vecDisc, vecLen...)
-	innerVec = append(innerVec, elemDisc...)
-	innerVec = append(innerVec, escrowIDBytes...)
+	pubKey, err := k.signer.PublicKey(ctx)
+	if err != nil {
+		return "", fmt.Errorf("load keeper signer public key: %w", err)
+	}
 
-	outerVec := append(vecDisc, vecLen...)
-	outerVec = append(outerVec, 0x01) // num elements
-	outerVec = append(outerVec, innerVec...)
-
-	// Minimal XDR: version "AAAA" + operations vector
-	xdr := "AAAA" + string(outerVec)
-
-	return xdr, nil
+	return tx.BuildClaimRefundTx(tx.ClaimRefundTxParams{
+		ContractID:     k.contractID,
+		SourcePublic:   ed25519.PublicKey(pubKey),
+		EscrowID:       escrow.EscrowID,
+		SequenceNumber: int64(latestLedger) + 1,
+	})
 }
 
 // submitTransaction submits a signed transaction to the Soroban network.
 func (k *Keeper) submitTransaction(ctx context.Context, txXDR string, signature []byte) (string, error) {
-	reqBody := map[string]string{"transaction": txXDR}
+	signedXDR := txXDR
+	if len(signature) > 0 {
+		if k.signer == nil {
+			return "", errors.New("keeper signer must not be nil")
+		}
+		pubKey, err := k.signer.PublicKey(ctx)
+		if err != nil {
+			return "", fmt.Errorf("load signer public key for signature attachment: %w", err)
+		}
+		signedXDR, err = tx.AttachTransactionSignature(txXDR, ed25519.PublicKey(pubKey), signature)
+		if err != nil {
+			return "", fmt.Errorf("attach transaction signature: %w", err)
+		}
+	}
+
+	reqBody := map[string]string{"transaction": signedXDR}
 	jsonBytes, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", fmt.Errorf("marshal error: %w", err)
@@ -544,7 +590,7 @@ func (k *Keeper) submitTransaction(ctx context.Context, txXDR string, signature 
 		return "", fmt.Errorf("create request error: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := k.clientOrDefault().Do(req)
 	if err != nil {
 		return "", fmt.Errorf("RPC HTTP submit error: %w", err)
 	}
@@ -552,6 +598,9 @@ func (k *Keeper) submitTransaction(ctx context.Context, txXDR string, signature 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", fmt.Errorf("read submit body error: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("RPC HTTP submit status %d: %s", resp.StatusCode, string(body))
 	}
 	var result struct {
 		Hash string `json:"hash"`

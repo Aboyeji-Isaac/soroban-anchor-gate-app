@@ -61,3 +61,9 @@ stateDiagram-v2
 | `lock_duration` | `u64` | `bigint` | `uint64` | Seconds |
 | `profile_hash` | `BytesN<32>` | `string` (64-char hex / 32 bytes) | `[32]byte` | Strictly validated 32-byte SHA-256 digest |
 | `fee_bps` | `u32` | `number` | N/A | Validated range `0 <= fee_bps <= 10000` |
+
+---
+
+## 5. Contract Error Codes
+
+All 38 `EscrowError` variants (`#1` through `#38`) defined in [`contracts/src/errors.rs`](../contracts/src/errors.rs), along with their causes and client-side remediation guidance, are documented in [`docs/contract-errors.md`](./contract-errors.md).

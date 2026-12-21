@@ -32,7 +32,7 @@
  * @packageDocumentation
  */
 
-import { createHash } from "crypto";
+import { createHash, timingSafeEqual } from "crypto";
 
 /**
  * Beneficiary banking coordinates committed to on-chain.
@@ -363,4 +363,114 @@ export function formatBankingProfileHash(hash: Uint8Array): string {
  */
 export function hashBankingProfileHex(profile: BankingProfile): string {
   return formatBankingProfileHash(hashBankingProfile(profile));
+}
+
+/** Exact byte length of an HTLC SHA-256 hashlock (`BytesN<32>`). */
+const HASHLOCK_DIGEST_BYTES = 32;
+
+/** Matches a 32-byte digest encoded as 64 hexadecimal characters. */
+const HASHLOCK_HEX_PATTERN = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * Computes the 32-byte SHA-256 HTLC hashlock digest for a secret preimage,
+ * matching the contract's `env.crypto().sha256(&preimage)`.
+ *
+ * @param preimage - Non-empty raw preimage bytes (`Uint8Array`/`Buffer`) or
+ *   UTF-8 string.
+ * @returns Fresh 32-byte SHA-256 digest as a `Buffer`.
+ * @throws {Error} If `preimage` is empty or neither a `Uint8Array` nor a
+ *   `string`.
+ */
+export function computeHashlockDigest(preimage: Uint8Array | string): Buffer {
+  if (typeof preimage === "string") {
+    if (preimage.length === 0) {
+      throw new Error("HTLC preimage cannot be empty");
+    }
+    return createHash("sha256").update(preimage, "utf8").digest();
+  }
+  if (preimage instanceof Uint8Array) {
+    if (preimage.length === 0) {
+      throw new Error("HTLC preimage cannot be empty");
+    }
+    return createHash("sha256").update(preimage).digest();
+  }
+  throw new Error("HTLC preimage must be a Uint8Array or string");
+}
+
+/**
+ * Formats a 32-byte HTLC hashlock digest as 64 lowercase hexadecimal characters.
+ *
+ * @param digest - 32-byte SHA-256 digest.
+ * @returns 64 lowercase hexadecimal characters.
+ * @throws {Error} If `digest` is not a `Uint8Array` or is not exactly 32 bytes.
+ */
+export function formatHashlockHex(digest: Uint8Array): string {
+  if (!(digest instanceof Uint8Array)) {
+    throw new Error("Hashlock digest must be a Uint8Array");
+  }
+  if (digest.length !== HASHLOCK_DIGEST_BYTES) {
+    throw new Error(
+      `Hashlock digest must be exactly 32 bytes (got ${digest.length})`
+    );
+  }
+  return Buffer.from(
+    digest.buffer,
+    digest.byteOffset,
+    digest.byteLength
+  ).toString("hex");
+}
+
+/**
+ * Validates and normalizes an HTLC hashlock into a 32-byte `Buffer`.
+ *
+ * Accepts either a 64-character hexadecimal string (without `0x` prefix) or a
+ * 32-byte `Uint8Array`/`Buffer`.
+ *
+ * @param hashlock - 32-byte hashlock digest as hex or bytes.
+ * @returns Fresh 32-byte `Buffer`.
+ * @throws {Error} If the value is not exactly 32 bytes or valid 64-char hex.
+ */
+export function parseHashlockBytes(hashlock: string | Uint8Array): Buffer {
+  if (typeof hashlock === "string") {
+    if (!HASHLOCK_HEX_PATTERN.test(hashlock)) {
+      throw new Error(
+        `Hashlock must be exactly 32 bytes (64 hex characters): ${hashlock}`
+      );
+    }
+    return Buffer.from(hashlock, "hex");
+  }
+  if (hashlock instanceof Uint8Array) {
+    if (hashlock.length !== HASHLOCK_DIGEST_BYTES) {
+      throw new Error(
+        `Hashlock must be exactly 32 bytes (got ${hashlock.length})`
+      );
+    }
+    return Buffer.from(
+      hashlock.buffer,
+      hashlock.byteOffset,
+      hashlock.byteLength
+    );
+  }
+  throw new Error(
+    "Hashlock must be a 64-character hex string or a 32-byte Uint8Array"
+  );
+}
+
+/**
+ * Verifies client-side that `SHA-256(preimage)` equals `expectedHashlock`
+ * using constant-time byte comparison.
+ *
+ * @param preimage - Candidate preimage bytes or UTF-8 string.
+ * @param expectedHashlock - Expected 32-byte hashlock (64-char hex or 32 bytes).
+ * @returns `true` if `SHA-256(preimage)` matches `expectedHashlock`.
+ * @throws {Error} If `preimage` is empty/invalid or `expectedHashlock` is not
+ *   a valid 32-byte digest.
+ */
+export function verifyPreimageMatchesHashlock(
+  preimage: Uint8Array | string,
+  expectedHashlock: string | Uint8Array
+): boolean {
+  const actual = computeHashlockDigest(preimage);
+  const expected = parseHashlockBytes(expectedHashlock);
+  return timingSafeEqual(actual, expected);
 }

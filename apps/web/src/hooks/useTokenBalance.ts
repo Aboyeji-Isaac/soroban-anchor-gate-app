@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /**
  * Live token / XLM balance watcher used by the escrow forms.
@@ -197,11 +197,13 @@ export function isAccountFunded(snapshot: TokenBalanceSnapshot): boolean {
 /** Fetches the raw Horizon account record (balances + reserve inputs). */
 export async function fetchAccountBalances(
   horizonUrl: string,
-  account: string
+  account: string,
+  signal?: AbortSignal
 ): Promise<HorizonAccountResponse> {
   const base = horizonUrl.replace(/\/+$/, "");
   const response = await fetch(`${base}/accounts/${encodeURIComponent(account)}`, {
     headers: { Accept: "application/json" },
+    signal,
   });
 
   if (!response.ok) {
@@ -213,6 +215,36 @@ export async function fetchAccountBalances(
     throw new Error("Horizon returned a malformed account record");
   }
   return payload;
+}
+
+export interface TrackedRequest {
+  signal: AbortSignal;
+  /** True once aborted or superseded by a newer request. */
+  isStale: () => boolean;
+  abort: () => void;
+}
+
+/**
+ * Tracks in-flight lookups so only the newest one may publish its result.
+ * Starting a request aborts the previous one and bumps a generation counter,
+ * which also guards responses that ignore the abort signal.
+ */
+export function createRequestTracker(): { begin: () => TrackedRequest } {
+  let generation = 0;
+  let current: AbortController | null = null;
+  return {
+    begin() {
+      current?.abort();
+      const controller = new AbortController();
+      current = controller;
+      const mine = ++generation;
+      return {
+        signal: controller.signal,
+        isStale: () => controller.signal.aborted || mine !== generation,
+        abort: () => controller.abort(),
+      };
+    },
+  };
 }
 
 export interface UseTokenBalanceOptions {
@@ -264,6 +296,9 @@ export function useTokenBalance(
   } | null>(null);
   const [nonce, setNonce] = useState(0);
 
+  // Only the newest lookup may write state.
+  const trackerRef = useRef(createRequestTracker());
+
   const refresh = useCallback(() => setNonce((value) => value + 1), []);
 
   const assetCode = asset?.code;
@@ -287,12 +322,13 @@ export function useTokenBalance(
   useEffect(() => {
     if (!account) return;
 
-    let cancelled = false;
+    const request = trackerRef.current.begin();
+    const isStale = request.isStale;
     const key = requestKey;
 
-    fetchAccountBalances(horizonUrl, account)
+    fetchAccountBalances(horizonUrl, account, request.signal)
       .then((payload) => {
-        if (cancelled) return;
+        if (isStale()) return;
         setResult({
           key,
           snapshot: parseHorizonAccount(payload, { code: assetCode, issuer: assetIssuer }),
@@ -300,7 +336,7 @@ export function useTokenBalance(
         });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (isStale()) return;
         setResult({
           key,
           snapshot: null,
@@ -309,7 +345,7 @@ export function useTokenBalance(
       });
 
     return () => {
-      cancelled = true;
+      request.abort();
     };
   }, [account, horizonUrl, assetCode, assetIssuer, requestKey]);
 

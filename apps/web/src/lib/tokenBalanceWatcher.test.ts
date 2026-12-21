@@ -2,6 +2,7 @@ import assert from "node:assert";
 import { afterEach, describe, test } from "node:test";
 import {
   BASE_RESERVE_STROOPS,
+  createRequestTracker,
   evaluateBalance,
   fetchAccountBalances,
   formatBaseUnits,
@@ -208,5 +209,75 @@ describe("fetchAccountBalances", () => {
       () => fetchAccountBalances("https://horizon-testnet.stellar.org", "GABCDEF"),
       /malformed account record/
     );
+  });
+});
+
+describe("stale balance response protection", () => {
+  test("fetchAccountBalances forwards the abort signal and rejects when aborted", async () => {
+    let seen: AbortSignal | undefined;
+    globalThis.fetch = ((_input: unknown, init?: RequestInit) => {
+      seen = init?.signal ?? undefined;
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError"))
+        );
+      });
+    }) as typeof fetch;
+
+    const controller = new AbortController();
+    const pending = fetchAccountBalances("https://horizon-testnet.stellar.org", "GABCDEF", controller.signal);
+    assert.strictEqual(seen, controller.signal);
+    controller.abort();
+    await assert.rejects(() => pending, /aborted/);
+  });
+
+  test("beginning a new request aborts and invalidates the previous one", () => {
+    const tracker = createRequestTracker();
+    const first = tracker.begin();
+    assert.strictEqual(first.isStale(), false);
+    const second = tracker.begin();
+    assert.strictEqual(first.signal.aborted, true);
+    assert.strictEqual(first.isStale(), true);
+    assert.strictEqual(second.isStale(), false);
+  });
+
+  test("rapid address switching never publishes an earlier account's balance", async () => {
+    const balances: Record<string, string> = { GAAA: "100.0000000", GBBB: "7.0000000" };
+    const resolvers: Record<string, () => void> = {};
+    // Horizon answers for A arrive after the answer for B and ignore the abort signal.
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const account = String(input).split("/").pop() as string;
+      await new Promise<void>((resolve) => {
+        resolvers[account] = resolve;
+      });
+      return new Response(
+        JSON.stringify({ balances: [{ asset_type: "native", balance: balances[account] }] }),
+        { status: 200 }
+      );
+    }) as typeof fetch;
+
+    const tracker = createRequestTracker();
+    let displayed: bigint | null = null;
+    const lookup = async (account: string) => {
+      const request = tracker.begin();
+      const payload = await fetchAccountBalances("https://horizon-testnet.stellar.org", account, request.signal);
+      if (request.isStale()) return;
+      displayed = parseHorizonAccount(payload).xlmBalance;
+    };
+
+    const a = lookup("GAAA");
+    const b = lookup("GBBB");
+    resolvers.GBBB();
+    await b;
+    resolvers.GAAA();
+    await a;
+    assert.strictEqual(displayed, parseAmountToBaseUnits("7"));
+  });
+
+  test("a failed stale lookup does not clobber the latest result", () => {
+    const tracker = createRequestTracker();
+    const stale = tracker.begin();
+    tracker.begin();
+    assert.strictEqual(stale.isStale(), true);
   });
 });

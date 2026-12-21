@@ -11,6 +11,16 @@ pub enum EscrowStatus {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractSummary {
+    pub total_escrows: u64,
+    pub funded_escrows: u64,
+    pub disbursed_escrows: u64,
+    pub refunded_escrows: u64,
+    pub disputed_escrows: u64,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EscrowRecord {
     pub payer: Address,
     pub beneficiary: Address,
@@ -120,6 +130,7 @@ pub enum DataKey {
     Treasury,
     FeeBps,
     EscrowCounter,
+    EscrowStatusCount(EscrowStatus),
     Escrow(u64),
     TokenWhitelisted(Address),
     WhitelistActive,
@@ -165,6 +176,11 @@ pub enum DataKey {
     // Merkle-proof beneficiary whitelist (Issue 54)
     BeneficiaryMerkleRoot,
     CorridorMerkleRoot(Address),
+    // Bounded payer and beneficiary escrow ID indexes (Issue 256)
+    EscrowPayerIndex(Address, u64),
+    EscrowBeneficiaryIndex(Address, u64),
+    EscrowPayerIndexCount(Address),
+    EscrowBeneficiaryIndexCount(Address),
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.
