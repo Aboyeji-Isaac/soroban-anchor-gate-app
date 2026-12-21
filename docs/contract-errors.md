@@ -1,6 +1,6 @@
 # Escrow Contract Error Reference (`EscrowError`)
 
-This document is the canonical reference for all 38 error variants defined in [`contracts/src/errors.rs`](../contracts/src/errors.rs) (`#[contracterror] #[repr(u32)] pub enum EscrowError`).
+This document is the canonical reference for all 47 error variants defined in [`contracts/src/errors.rs`](../contracts/src/errors.rs) (`#[contracterror] #[repr(u32)] pub enum EscrowError`).
 
 Soroban RPC surfaces contract reverts as numeric host error diagnostics in the form:
 
@@ -10,12 +10,12 @@ HostError: Error(Contract, #<code>)
 
 Client layers translate these codes into structured errors and plain-language remediation guidance:
 
-- **Web Frontend (`apps/web`)**: [`ESCROW_CONTRACT_ERRORS`](../apps/web/src/components/SimulationModal.tsx) and `explainSimulationError()` translate codes `#1` through `#38` during pre-flight simulation before Freighter prompts the user to sign.
+- **Web Frontend (`apps/web`)**: [`ESCROW_CONTRACT_ERRORS`](../apps/web/src/components/SimulationModal.tsx) and `explainSimulationError()` translate codes `#1` through `#47` during pre-flight simulation before Freighter prompts the user to sign.
 - **TypeScript SDK (`packages/contract-client`)**: [`ContractErrorCode` / `parseContractError()`](../packages/contract-client/src/errors.ts) maps numeric contract codes into typed `ContractError` subclasses carrying `code`, `errorName`, `message`, and `remediation`.
 
 ---
 
-## Error Code Reference (1-38)
+## Error Code Reference (1-47)
 
 ### Core Initialization, Authorization & Lifecycle (1-12)
 
@@ -109,3 +109,19 @@ const detail = explainSimulationError("HostError: Error(Contract, #11)");
 ```
 
 See also [`docs/contract-parity.md`](./contract-parity.md) for contract function signatures, state transitions, and event schemas.
+
+### Error Telemetry Refinements (39-47)
+
+These codes replace previously overloaded generic codes (`InvalidStatus`, `ZeroAmount`) so clients can tell failure paths apart.
+
+| Code | Variant | Cause | Client / User-Facing Remediation |
+|---:|---|---|---|
+| `39` | `DuplicateEscrowId` | The same escrow ID appears more than once in a batch request. | Remove duplicate escrow IDs from the batch so each escrow is listed once. |
+| `40` | `InvalidOracleRate` | The rate oracle returned a zero or negative execution rate. | Check the rate oracle feed for the escrow token and retry once it reports a positive rate. |
+| `41` | `InvalidCommittedRate` | A committed FX rate was supplied but is zero or negative. | Provide a strictly positive committed rate, or omit it to disable rate locking. |
+| `42` | `ZeroAddress` | A required address argument is the all-zero placeholder address. | Supply a real Stellar account or contract address instead of the zero address. |
+| `43` | `BeneficiaryUnchanged` | The new beneficiary is identical to the current beneficiary. | Provide a different beneficiary address, or skip the update. |
+| `44` | `InvalidStreamParams` | A payment stream was created with a non-positive rate or zero duration. | Use a positive per-second rate and a non-zero stream duration. |
+| `45` | `StreamTerminated` | The payment stream has already been terminated. | Query the stream state; terminated streams cannot be withdrawn from or cancelled again. |
+| `46` | `InvalidExtension` | An unlock-time extension of zero seconds was requested. | Request a positive number of seconds when extending the escrow lock. |
+| `47` | `StorageCorrupted` | An internal storage collection was read out of bounds, indicating corrupted state. | Report the transaction hash to the protocol maintainers; this indicates an internal invariant violation. |

@@ -3317,7 +3317,7 @@ fn test_terminating_stream_returns_only_unaccrued_capital() {
     assert_eq!(token_client.balance(&contract_id), 0);
     assert_eq!(
         client.try_terminate_stream(&stream_id, &payer),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::StreamTerminated))
     );
 }
 
@@ -5329,7 +5329,7 @@ fn test_batch_create_escrows_validation_boundaries_and_atomicity() {
     bad_rate_item.committed_rate = Some(0);
     assert_eq!(
         client.try_batch_create_escrows(&vec![&env, bad_rate_item]),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::InvalidCommittedRate))
     );
 
     let mut overflow_lock =
@@ -5597,7 +5597,7 @@ fn test_batch_release_error_cases_and_duplicate_protection() {
     // 4. Duplicate escrow ID rejected atomically (prevents double-spend).
     assert_eq!(
         client.try_batch_release(&vec![&env, 1, 1]),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::DuplicateEscrowId))
     );
     assert_eq!(client.get_escrow(&1).status, EscrowStatus::Funded);
     assert_eq!(token_client.balance(&contract_id), 10_000);
@@ -6519,15 +6519,15 @@ fn test_update_beneficiary_rejects_zero_and_identical_replacements() {
 
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &zero_account),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::ZeroAddress))
     );
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &zero_contract),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::ZeroAddress))
     );
     assert_eq!(
         client.try_update_beneficiary(&escrow_id, &payer, &beneficiary),
-        Err(Ok(EscrowError::InvalidStatus))
+        Err(Ok(EscrowError::BeneficiaryUnchanged))
     );
     assert_eq!(client.get_escrow(&escrow_id).beneficiary, beneficiary);
 }
@@ -6788,7 +6788,7 @@ fn test_extend_lock_duration_rejects_zero_extra_seconds() {
 
     assert_eq!(
         client.try_extend_lock_duration(&escrow_id, &payer, &0),
-        Err(Ok(EscrowError::ZeroAmount))
+        Err(Ok(EscrowError::InvalidExtension))
     );
 }
 
@@ -6871,4 +6871,96 @@ fn test_extend_lock_duration_requires_payer_auth() {
     let auths = env.auths();
     assert_eq!(auths.len(), 1);
     assert_eq!(auths[0].0, payer);
+}
+
+// ---------------------------------------------------------------------------
+// Error telemetry refinements (Issue 27): every new code is reachable and
+// surfaces with its exact numeric value.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_error_codes_are_stable_and_distinct() {
+    let codes = [
+        (EscrowError::NotInitialized, 1u32),
+        (EscrowError::NoStakeFound, 38),
+        (EscrowError::DuplicateEscrowId, 39),
+        (EscrowError::InvalidOracleRate, 40),
+        (EscrowError::InvalidCommittedRate, 41),
+        (EscrowError::ZeroAddress, 42),
+        (EscrowError::BeneficiaryUnchanged, 43),
+        (EscrowError::InvalidStreamParams, 44),
+        (EscrowError::StreamTerminated, 45),
+        (EscrowError::InvalidExtension, 46),
+        (EscrowError::StorageCorrupted, 47),
+    ];
+    for (err, code) in codes {
+        assert_eq!(err as u32, code);
+    }
+}
+
+#[test]
+fn test_create_stream_rejects_invalid_params_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 100);
+    client.init(&admin, &treasury, &0);
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &0, &10),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &-1, &10),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+    assert_eq!(
+        client.try_create_stream(&payer, &beneficiary, &token_client.address, &3, &0),
+        Err(Ok(EscrowError::InvalidStreamParams))
+    );
+}
+
+#[test]
+fn test_invalid_committed_rate_rejected_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+    for rate in [0i128, -5] {
+        let mut params =
+            make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 5_000, 9);
+        params.committed_rate = Some(rate);
+        assert_eq!(
+            client.try_create_escrow_with_params(&params),
+            Err(Ok(EscrowError::InvalidCommittedRate))
+        );
+        assert_eq!(
+            client.try_batch_create_escrows(&vec![&env, params]),
+            Err(Ok(EscrowError::InvalidCommittedRate))
+        );
+    }
+}
+
+#[test]
+fn test_non_positive_oracle_rate_rejected_with_specific_code() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, beneficiary, anchor, token_client, _) =
+        setup_test_env(&env, 20_000);
+    client.init(&admin, &treasury, &0);
+    let oracle = env.register(MockRateOracle, ());
+    set_mock_rate(&env, &oracle, 100);
+    client.configure_rate_oracle(&admin, &oracle, &1_000);
+
+    let mut params =
+        make_batch_init_param(&env, &payer, &beneficiary, &token_client.address, 10_000, 7);
+    params.committed_rate = Some(100);
+    let escrow_id = client.create_escrow_with_params(&params);
+
+    set_mock_rate(&env, &oracle, 0);
+    assert_eq!(
+        client.try_release_to_anchor(&escrow_id, &payer, &anchor),
+        Err(Ok(EscrowError::InvalidOracleRate))
+    );
+    assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
 }
