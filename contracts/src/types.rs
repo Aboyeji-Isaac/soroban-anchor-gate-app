@@ -184,6 +184,25 @@ pub enum DataKey {
     EscrowBeneficiaryIndex(Address, u64),
     EscrowPayerIndexCount(Address),
     EscrowBeneficiaryIndexCount(Address),
+    // Emergency circuit-breaker pause (Issue 46)
+    EmergencyPauseState,
+    // Minimum escrow amount floor per token (Issue 266)
+    MinTokenAmount(Address),
+}
+
+/// Emergency circuit-breaker state (Issue 46).
+///
+/// `paused` is the stored flag; readers must also compare
+/// `expiration_timestamp` against the ledger timestamp, because the pause
+/// auto-expires (reverts to active) once that time passes even though the
+/// stored record is retained for audit. `initiator` is the admin who most
+/// recently paused the contract, or `None` if it has never been paused.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmergencyPauseState {
+    pub paused: bool,
+    pub initiator: Option<Address>,
+    pub expiration_timestamp: u64,
 }
 
 /// Stored KYC attestation: profile hash + oracle pubkey + attestation timestamp.

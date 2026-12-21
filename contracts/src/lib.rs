@@ -8,9 +8,9 @@ mod test;
 
 use crate::errors::EscrowError;
 use crate::types::{
-    AnchorStake, ContractSummary, DataKey, DisbursementCommitment, EscrowEntry, EscrowInitParams,
-    EscrowRecord, EscrowStatus, EscrowStream, EscrowTerms, KycAttestation, SettlementProposal,
-    SwapRoute, VolumeTracker, WhitelistProposal,
+    AnchorStake, ContractSummary, DataKey, DisbursementCommitment, EmergencyPauseState,
+    EscrowEntry, EscrowInitParams, EscrowRecord, EscrowStatus, EscrowStream, EscrowTerms,
+    KycAttestation, SettlementProposal, SwapRoute, VolumeTracker, WhitelistProposal,
 };
 use soroban_sdk::{
     contract, contractclient, contractimpl, panic_with_error, symbol_short, token, xdr::ToXdr,
@@ -72,6 +72,11 @@ pub const MAX_MERKLE_PROOF_DEPTH: u32 = 32;
 pub const MAX_BATCH_SIZE: u32 = 20;
 
 pub const MAX_DISPUTE_EVIDENCE_HASHES: u32 = 10;
+
+/// Maximum emergency-pause duration in seconds (72 hours, Issue 46). The cap
+/// guarantees the circuit breaker auto-expires and can never lock the
+/// platform indefinitely; admins may re-pause if remediation takes longer.
+pub const MAX_PAUSE_DURATION_SECONDS: u64 = 72 * 3600;
 
 /// Canonical namespace topic for standardized indexed escrow lifecycle events (Issue 56).
 pub const EVENT_NAMESPACE_ESCROW: &str = "Escrow";
@@ -158,6 +163,53 @@ impl EscrowGate {
             .instance()
             .get::<DataKey, bool>(&DataKey::AdminRegistry(account.clone()))
             .unwrap_or(false)
+    }
+
+    /// Stored emergency-pause record, normalized for auto-expiry (Issue 46):
+    /// once the expiration timestamp has passed the contract is active again
+    /// (`paused == false`) even though the record is retained for audit.
+    fn emergency_pause_state(env: &Env) -> EmergencyPauseState {
+        let mut state: EmergencyPauseState = env
+            .storage()
+            .instance()
+            .get(&DataKey::EmergencyPauseState)
+            .unwrap_or(EmergencyPauseState {
+                paused: false,
+                initiator: None,
+                expiration_timestamp: 0,
+            });
+        if state.paused && env.ledger().timestamp() >= state.expiration_timestamp {
+            state.paused = false;
+        }
+        state
+    }
+
+    /// Circuit-breaker guard for new escrow creation (Issue 46). Refunds,
+    /// releases, and other exits deliberately do not call this so emergency
+    /// refunds remain operational while paused.
+    fn ensure_not_paused(env: &Env) -> Result<(), EscrowError> {
+        if Self::emergency_pause_state(env).paused {
+            return Err(EscrowError::ContractPaused);
+        }
+        Ok(())
+    }
+
+    /// Minimum-amount floor guard (Issue 266). A stored floor of 0 (or no
+    /// floor configured) disables the check, preserving prior behaviour.
+    fn ensure_min_token_amount(
+        env: &Env,
+        token: &Address,
+        amount: i128,
+    ) -> Result<(), EscrowError> {
+        let min_amount: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::MinTokenAmount(token.clone()))
+            .unwrap_or(0);
+        if amount < min_amount {
+            return Err(EscrowError::BelowMinimumAmount);
+        }
+        Ok(())
     }
 
     fn is_rate_within_limit(
@@ -367,6 +419,13 @@ impl EscrowGate {
         if amount <= 0 {
             return Err(EscrowError::ZeroAmount);
         }
+
+        // Emergency circuit breaker (Issue 46) and per-token minimum
+        // escrow floor (Issue 266). This internal path backs
+        // `create_escrow`, `create_escrow_with_proof`, and
+        // `create_escrow_with_params`.
+        Self::ensure_not_paused(&env)?;
+        Self::ensure_min_token_amount(&env, &token, amount)?;
 
         if !Self::is_token_whitelisted(env.clone(), token.clone()) {
             return Err(EscrowError::TokenNotWhitelisted);
@@ -3524,6 +3583,134 @@ impl EscrowGate {
 
     // --- Rate-Limiting Volume Governor (Issue 57) ---
 
+    /// Engages the emergency circuit breaker (Issue 46), halting new escrow
+    /// creation (`create_escrow`, `create_escrow_with_params`,
+    /// `create_escrow_with_proof`, `batch_create_escrows`) until the pause
+    /// expires or an admin lifts it with `unpause_contract`. Refunds and
+    /// releases remain operational. Restricted to multi-admin authorization:
+    /// `caller` must be the primary admin or a registered admin
+    /// (`AdminRegistry`). `duration_seconds` must be in
+    /// `1..=MAX_PAUSE_DURATION_SECONDS` (72 hours) so the pause always
+    /// auto-expires. Returns the expiration timestamp. Re-pausing while
+    /// already paused updates the initiator and expiration.
+    pub fn pause_contract(
+        env: Env,
+        caller: Address,
+        duration_seconds: u64,
+    ) -> Result<u64, EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        if duration_seconds == 0 || duration_seconds > MAX_PAUSE_DURATION_SECONDS {
+            return Err(EscrowError::InvalidPauseDuration);
+        }
+        let expiration_timestamp = env
+            .ledger()
+            .timestamp()
+            .checked_add(duration_seconds)
+            .ok_or(EscrowError::ArithmeticOverflow)?;
+        let state = EmergencyPauseState {
+            paused: true,
+            initiator: Some(caller.clone()),
+            expiration_timestamp,
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyPauseState, &state);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events().publish(
+            (Symbol::new(&env, "contract_paused"), caller),
+            expiration_timestamp,
+        );
+        Ok(expiration_timestamp)
+    }
+
+    /// Lifts the emergency pause before its expiration (Issue 46).
+    /// Restricted to multi-admin authorization, like `pause_contract`.
+    /// The stored record is retained with `paused == false` for audit.
+    pub fn unpause_contract(env: Env, caller: Address) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        let mut state = Self::emergency_pause_state(&env);
+        state.paused = false;
+        env.storage()
+            .instance()
+            .set(&DataKey::EmergencyPauseState, &state);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events()
+            .publish((Symbol::new(&env, "contract_unpaused"), caller), ());
+        Ok(())
+    }
+
+    /// Current emergency-pause state (Issue 46), normalized for auto-expiry:
+    /// after the expiration timestamp passes this reports `paused == false`
+    /// (active) with the last initiator and expiration retained.
+    pub fn get_emergency_pause_state(env: Env) -> EmergencyPauseState {
+        Self::emergency_pause_state(&env)
+    }
+
+    /// Whether new escrow creation is currently halted by the emergency
+    /// circuit breaker (Issue 46), accounting for auto-expiry.
+    pub fn is_paused(env: Env) -> bool {
+        Self::emergency_pause_state(&env).paused
+    }
+
+    /// Sets the minimum escrow amount floor for a token (Issue 266).
+    /// Escrows below the floor revert with `BelowMinimumAmount`, preventing
+    /// dust micro-escrows from bloating persistent storage. A floor of 0
+    /// disables the check for that token. Requires administrator
+    /// authorization (primary or registered multi-admin).
+    pub fn set_min_token_amount(
+        env: Env,
+        caller: Address,
+        token: Address,
+        min_amount: i128,
+    ) -> Result<(), EscrowError> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(EscrowError::NotInitialized);
+        }
+        caller.require_auth();
+        if !Self::check_is_admin(&env, &caller) {
+            return Err(EscrowError::Unauthorized);
+        }
+        if min_amount < 0 {
+            return Err(EscrowError::InvalidMinAmount);
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::MinTokenAmount(token.clone()), &min_amount);
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
+        env.events().publish(
+            (Symbol::new(&env, "min_token_amount_set"), token),
+            min_amount,
+        );
+        Ok(())
+    }
+
+    /// Minimum escrow amount floor for a token (Issue 266).
+    /// Returns 0 when no floor is configured (check disabled).
+    pub fn get_min_token_amount(env: Env, token: Address) -> i128 {
+        env.storage()
+            .instance()
+            .get(&DataKey::MinTokenAmount(token))
+            .unwrap_or(0)
+    }
+
     /// Sets the rolling 1-hour volume limit for a specific token.
     /// A limit of 0 disables the volume limit for that token.
     /// Requires administrator authorization.
@@ -4276,6 +4463,10 @@ impl EscrowGate {
             return Err(EscrowError::TooManyDisbursements);
         }
 
+        // Emergency circuit breaker (Issue 46): batch creation must not
+        // bypass the pause that guards single escrow creation.
+        Self::ensure_not_paused(&env)?;
+
         let current_time = env.ledger().timestamp();
         let allow_clawback = Self::is_allow_clawback_tokens(env.clone());
 
@@ -4288,6 +4479,8 @@ impl EscrowGate {
             if item.amount <= 0 {
                 return Err(EscrowError::ZeroAmount);
             }
+            // Per-token minimum escrow floor (Issue 266), per item.
+            Self::ensure_min_token_amount(&env, &item.token, item.amount)?;
             if item.cancellation_penalty_bps > 10_000 {
                 return Err(EscrowError::InvalidBps);
             }
