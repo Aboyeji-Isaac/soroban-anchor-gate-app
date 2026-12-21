@@ -56,6 +56,15 @@ export const ESCROW_CONTRACT_ERRORS: Record<number, { name: string; explanation:
   36: { name: "InsufficientStake", explanation: "The anchor does not have enough staked collateral to cover this operation." },
   37: { name: "StakeCooldownNotMet", explanation: "The 14-day collateral cooldown period has not elapsed yet." },
   38: { name: "NoStakeFound", explanation: "No active collateral stake record exists for this anchor." },
+  39: { name: "DuplicateEscrowId", explanation: "The same escrow ID appears more than once in a batch request." },
+  40: { name: "InvalidOracleRate", explanation: "The rate oracle returned a zero or negative execution rate." },
+  41: { name: "InvalidCommittedRate", explanation: "A committed FX rate was supplied but is zero or negative." },
+  42: { name: "ZeroAddress", explanation: "A required address argument is the all-zero placeholder address." },
+  43: { name: "BeneficiaryUnchanged", explanation: "The new beneficiary is identical to the current beneficiary." },
+  44: { name: "InvalidStreamParams", explanation: "A payment stream was created with a non-positive rate or zero duration." },
+  45: { name: "StreamTerminated", explanation: "The payment stream has already been terminated." },
+  46: { name: "InvalidExtension", explanation: "An unlock-time extension of zero seconds was requested." },
+  47: { name: "StorageCorrupted", explanation: "An internal storage collection was read out of bounds, indicating corrupted state." },
 };
 
 /** Explanations for Soroban host error categories (`Error(<Type>, <Code>)`). */
