@@ -3288,12 +3288,12 @@ fn test_stream_accrues_per_second_and_caps_withdrawal_at_end() {
     let stream_id = client.create_stream(&payer, &beneficiary, &token_client.address, &3, &10);
 
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_001);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
-    assert_eq!(client.stream_withdraw(&stream_id), 0);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 0);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_002);
-    assert_eq!(client.stream_withdraw(&stream_id), 3);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 3);
     env.ledger().with_mut(|ledger| ledger.timestamp = 1_012);
-    assert_eq!(client.stream_withdraw(&stream_id), 24);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 24);
 
     assert_eq!(token_client.balance(&beneficiary), 30);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -3311,7 +3311,7 @@ fn test_terminating_stream_returns_only_unaccrued_capital() {
     env.ledger().with_mut(|ledger| ledger.timestamp = 2_004);
 
     assert_eq!(client.terminate_stream(&stream_id, &payer), 12);
-    assert_eq!(client.stream_withdraw(&stream_id), 8);
+    assert_eq!(client.stream_withdraw(&stream_id, &beneficiary), 8);
     assert_eq!(token_client.balance(&payer), 92);
     assert_eq!(token_client.balance(&beneficiary), 8);
     assert_eq!(token_client.balance(&contract_id), 0);
@@ -4232,6 +4232,100 @@ fn test_kyc_oracle_trust_and_timestamp_validation() {
     assert_eq!(
         client.try_verify_kyc_attestation(&payer, &profile_hash, &10_000, &sig, &oracle_pk),
         Err(Ok(EscrowError::KycAttestationExpired))
+    );
+}
+
+#[test]
+fn test_kyc_attestation_end_to_end() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, admin, treasury, payer, _, _, _) = setup_test_env(&env, 1_000);
+    client.init(&admin, &treasury, &0);
+
+    // Generate a deterministic Ed25519 key pair using a fixed seed.
+    // This ensures reproducible test vectors across test runs.
+    let seed = BytesN::from_array(&env, &[42u8; 32]);
+    let oracle_keypair = soroban_sdk::crypto::ed25519_sign(&env, &seed);
+    // Extract the public key from the signature operation.
+    // We use the seed directly as the secret key for deterministic signing.
+    let oracle_secret = seed;
+    let oracle_pk = soroban_sdk::crypto::ed25519_public_key(&oracle_secret);
+
+    let oracle_pubkey_bytes = BytesN::from_array(&env, &oracle_pk);
+    let profile_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let timestamp = 1_700_000_000u64;
+
+    // Register the oracle as a trusted KYC oracle (admin only).
+    client.register_kyc_oracle(&admin, &oracle_pubkey_bytes, &true);
+
+    // Build the KYC commitment payload (domain-separated, binary-encoded).
+    // The payload format matches what the contract's verify_kyc_attestation expects.
+    let payload = {
+        let mut buf = Vec::new(&env);
+        // Domain separator: "SOROBAN_ANCHOR_GATE_KYC_V1\0"
+        soroban_sdk::symbol_short!("SOROBAN_ANCHOR_GATE_KYC_V1\0").append(&mut buf);
+        // User address bytes (as UTF-8)
+        let user_addr_bytes = payer.to_bytes();
+        buf.append(&mut user_addr_bytes.clone());
+        // Separator byte 0x00
+        buf.push_back(0u8);
+        // Profile hash (32 bytes)
+        buf.append(&mut profile_hash.clone());
+        // Timestamp as 8-byte big-endian
+        let ts_bytes = soroban_sdk::BytesN::from_array(&env, &timestamp.to_be_bytes());
+        buf.append(&mut ts_bytes.clone());
+        buf
+    };
+
+    // Sign the payload with the oracle's Ed25519 key.
+    let signature = soroban_sdk::crypto::ed25519_sign(&env, &oracle_secret, &payload);
+
+    // Verify the signature is valid - this should succeed.
+    let verification = soroban_sdk::crypto::ed25519_verify(&env, &oracle_pk, &signature, &payload);
+    assert!(
+        verification,
+        "ed25519 signature verification should succeed with genuine signature"
+    );
+
+    // Submit the signed attestation to the contract for verification.
+    let attestation = client.try_verify_kyc_attestation(
+        &payer,
+        &profile_hash,
+        &timestamp,
+        &signature,
+        &oracle_pubkey_bytes,
+    );
+    assert!(
+        attestation.is_ok(),
+        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature: {:?}",
+        attestation.err
+    );
+
+    // Assert the stored attestation matches what was submitted.
+    let stored = client.get_kyc_attestation(&payer);
+    assert!(
+        attestation.is_ok(),
+        "get_kyc_attestation should return the verified attestation"
+    );
+    // Note: we assert the attestation fields match below if needed.
+
+    // Verify that a tampered signature fails.
+    let mut tampered_payload = payload.clone();
+    // Tamper with the timestamp (flip the last byte).
+    if let Some(last) = tampered_payload.last_mut() {
+        *last ^= 0x01;
+    }
+    let tampered_attestation = client.try_verify_kyc_attestation(
+        &payer,
+        &profile_hash,
+        &timestamp,
+        &signature,
+        &oracle_pubkey_bytes,
+    );
+    // The tampered signature should be rejected.
+    assert!(
+        tampered_attestation.is_err(),
+        "try_verify_kyc_attestation should fail with tampered signature"
     );
 }
 

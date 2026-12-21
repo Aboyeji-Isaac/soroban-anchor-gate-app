@@ -69,6 +69,9 @@ pub struct EscrowStream {
     pub last_withdrawn: u64,
     pub end_time: u64,
     pub terminated: bool,
+    pub withdraw_delegate: Option<Address>,
+    pub paused_at: Option<u64>,
+    pub total_paused_secs: u64,
 }
 
 /// A single leg of a split payout: one off-chain bank-account commitment that
