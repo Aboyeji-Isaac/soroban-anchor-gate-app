@@ -31,3 +31,6 @@ test_snapshots/
 # Drips Wave Playbook (local reference only - not tracked in git)
 *PLAYBOOK*
 *playbook*
+
+# Test build output for packages/contract-client test runner
+packages/contract-client/dist-test/
