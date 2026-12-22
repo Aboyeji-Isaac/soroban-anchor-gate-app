@@ -3692,6 +3692,54 @@ fn test_edge_case_arbiter_resolved_first_vs_mutual_settlement() {
 }
 
 #[test]
+fn test_resolve_dispute_clears_pending_settlement_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &200);
+
+    let profile_hash = BytesN::from_array(&env, &[26u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &100,
+    );
+
+    // Payer proposes a mutual settlement before arbitration.
+    assert!(client
+        .try_propose_settlement_by(&escrow_id, &payer, &5_000)
+        .is_ok());
+    assert!(client.try_get_settlement_proposal(&escrow_id).is_ok());
+
+    // Admin resolves the dispute first.
+    let res_arbiter = client.try_resolve_dispute(&escrow_id, &admin, &6_000, &4_000);
+    assert!(res_arbiter.is_ok());
+
+    // The stale settlement proposal must be removed from storage.
+    assert_eq!(
+        client.try_get_settlement_proposal(&escrow_id),
+        Err(Ok(EscrowError::ProposalNotFound))
+    );
+
+    // Mutual settlement entrypoints must fail after admin resolution.
+    let res_prop = client.try_propose_settlement_by(&escrow_id, &payer, &5_000);
+    assert_eq!(res_prop, Err(Ok(EscrowError::InvalidStatus)));
+
+    let res_accept = client.try_accept_settlement_by(&escrow_id, &beneficiary);
+    assert_eq!(res_accept, Err(Ok(EscrowError::InvalidStatus)));
+
+    // Funds were already settled by the admin resolution.
+    assert_eq!(token_client.balance(&payer), 6_000);
+    assert_eq!(token_client.balance(&beneficiary), 4_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
 fn test_beneficiary_initiated_proposal_success() {
     let env = Env::default();
     env.mock_all_auths();
