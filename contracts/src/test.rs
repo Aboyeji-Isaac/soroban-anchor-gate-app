@@ -4237,96 +4237,54 @@ fn test_kyc_oracle_trust_and_timestamp_validation() {
 
 #[test]
 fn test_kyc_attestation_end_to_end() {
+    use ed25519_dalek::{Signer, SigningKey};
+
     let env = Env::default();
     env.mock_all_auths();
-    let (client, _, admin, treasury, payer, _, _, _) = setup_test_env(&env, 1_000);
+    let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 1_000);
     client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|l| l.timestamp = 1_700_000_100);
 
-    // Generate a deterministic Ed25519 key pair using a fixed seed.
-    // This ensures reproducible test vectors across test runs.
-    let seed = BytesN::from_array(&env, &[42u8; 32]);
-    let oracle_keypair = soroban_sdk::crypto::ed25519_sign(&env, &seed);
-    // Extract the public key from the signature operation.
-    // We use the seed directly as the secret key for deterministic signing.
-    let oracle_secret = seed;
-    let oracle_pk = soroban_sdk::crypto::ed25519_public_key(&oracle_secret);
+    // Deterministic oracle key pair from a fixed seed.
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    let oracle_pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
+    client.register_kyc_oracle(&admin, &oracle_pubkey, &true);
 
-    let oracle_pubkey_bytes = BytesN::from_array(&env, &oracle_pk);
+    // The contract verifies Ed25519 over profile_hash || attested_at (LE u64).
     let profile_hash = BytesN::from_array(&env, &[1u8; 32]);
-    let timestamp = 1_700_000_000u64;
+    let attested_at = 1_700_000_000u64;
+    let mut message = [0u8; 40];
+    message[..32].copy_from_slice(&profile_hash.to_array());
+    message[32..].copy_from_slice(&attested_at.to_le_bytes());
+    let signature = BytesN::from_array(&env, &signing_key.sign(&message).to_bytes());
 
-    // Register the oracle as a trusted KYC oracle (admin only).
-    client.register_kyc_oracle(&admin, &oracle_pubkey_bytes, &true);
-
-    // Build the KYC commitment payload (domain-separated, binary-encoded).
-    // The payload format matches what the contract's verify_kyc_attestation expects.
-    let payload = {
-        let mut buf = Vec::new(&env);
-        // Domain separator: "SOROBAN_ANCHOR_GATE_KYC_V1\0"
-        soroban_sdk::symbol_short!("SOROBAN_ANCHOR_GATE_KYC_V1\0").append(&mut buf);
-        // User address bytes (as UTF-8)
-        let user_addr_bytes = payer.to_bytes();
-        buf.append(&mut user_addr_bytes.clone());
-        // Separator byte 0x00
-        buf.push_back(0u8);
-        // Profile hash (32 bytes)
-        buf.append(&mut profile_hash.clone());
-        // Timestamp as 8-byte big-endian
-        let ts_bytes = soroban_sdk::BytesN::from_array(&env, &timestamp.to_be_bytes());
-        buf.append(&mut ts_bytes.clone());
-        buf
-    };
-
-    // Sign the payload with the oracle's Ed25519 key.
-    let signature = soroban_sdk::crypto::ed25519_sign(&env, &oracle_secret, &payload);
-
-    // Verify the signature is valid - this should succeed.
-    let verification = soroban_sdk::crypto::ed25519_verify(&env, &oracle_pk, &signature, &payload);
-    assert!(
-        verification,
-        "ed25519 signature verification should succeed with genuine signature"
-    );
-
-    // Submit the signed attestation to the contract for verification.
-    let attestation = client.try_verify_kyc_attestation(
+    client.verify_kyc_attestation(
         &payer,
         &profile_hash,
-        &timestamp,
+        &attested_at,
         &signature,
-        &oracle_pubkey_bytes,
-    );
-    assert!(
-        attestation.is_ok(),
-        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature: {:?}",
-        attestation.err
+        &oracle_pubkey,
     );
 
-    // Assert the stored attestation matches what was submitted.
     let stored = client.get_kyc_attestation(&payer);
-    assert!(
-        attestation.is_ok(),
-        "get_kyc_attestation should return the verified attestation"
-    );
-    // Note: we assert the attestation fields match below if needed.
+    assert_eq!(stored.profile_hash, profile_hash);
+    assert_eq!(stored.oracle_pubkey, oracle_pubkey);
+    assert_eq!(stored.attested_at, attested_at);
 
-    // Verify that a tampered signature fails.
-    let mut tampered_payload = payload.clone();
-    // Tamper with the timestamp (flip the last byte).
-    if let Some(last) = tampered_payload.last_mut() {
-        *last ^= 0x01;
-    }
-    let tampered_attestation = client.try_verify_kyc_attestation(
-        &payer,
-        &profile_hash,
-        &timestamp,
-        &signature,
-        &oracle_pubkey_bytes,
-    );
-    // The tampered signature should be rejected.
-    assert!(
-        tampered_attestation.is_err(),
-        "try_verify_kyc_attestation should fail with tampered signature"
-    );
+    // A signature over a different timestamp must be rejected by the host
+    // Ed25519 verification (which panics on an invalid signature).
+    let mut tampered = message;
+    tampered[39] ^= 0x01;
+    let bad_signature = BytesN::from_array(&env, &signing_key.sign(&tampered).to_bytes());
+    assert!(client
+        .try_verify_kyc_attestation(
+            &payer,
+            &profile_hash,
+            &(attested_at + 1),
+            &bad_signature,
+            &oracle_pubkey,
+        )
+        .is_err());
 }
 
 #[test]
@@ -7057,4 +7015,105 @@ fn test_non_positive_oracle_rate_rejected_with_specific_code() {
         Err(Ok(EscrowError::InvalidOracleRate))
     );
     assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Persistent TTL extension for secondary escrow entries (Issue #265)
+// -------------------------------------------------------------------------------------------------
+
+fn persistent_ttl(env: &Env, contract_id: &Address, key: &DataKey) -> u32 {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    env.as_contract(contract_id, || env.storage().persistent().get_ttl(key))
+}
+
+#[test]
+fn test_auxiliary_escrow_entries_ttl_extended_on_write_and_mutation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 20_000);
+    let secondary = Address::generate(&env);
+    client.init(&admin, &treasury, &0);
+
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &BytesN::from_array(&env, &[65; 32]),
+        &100_000,
+    );
+
+    // Creation extends the escrow record and its terms entry to roughly
+    // PERSISTENT_EXTEND_TTL_AMOUNT (200_000 ledgers).
+    for key in [DataKey::Escrow(escrow_id), DataKey::EscrowTerms(escrow_id)] {
+        let ttl = persistent_ttl(&env, &contract_id, &key);
+        assert!(ttl >= 199_000, "{key:?} ttl {ttl} was not extended");
+    }
+
+    // Advance far enough that the remaining TTL drops below the 100_000
+    // extension threshold, then mutate the auxiliary entries. Each
+    // mutation must re-extend the entry it writes.
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += 120_000;
+        ledger.timestamp += 120_000;
+    });
+    assert!(persistent_ttl(&env, &contract_id, &DataKey::EscrowTerms(escrow_id)) < 100_000);
+
+    let hashlock = BytesN::from_array(&env, &[66; 32]);
+    client.set_hashlock(&escrow_id, &payer, &hashlock);
+    for key in [
+        DataKey::Hashlock(escrow_id),
+        DataKey::EscrowTerms(escrow_id),
+    ] {
+        let ttl = persistent_ttl(&env, &contract_id, &key);
+        assert!(ttl >= 199_000, "{key:?} ttl {ttl} was not re-extended");
+    }
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += 60_000;
+        ledger.timestamp += 60_000;
+    });
+    client.set_secondary_beneficiary(&escrow_id, &payer, &secondary);
+    let secondary_ttl = persistent_ttl(
+        &env,
+        &contract_id,
+        &DataKey::SecondaryBeneficiary(escrow_id),
+    );
+    assert!(
+        secondary_ttl >= 199_000,
+        "secondary beneficiary ttl {secondary_ttl} was not extended"
+    );
+    // Terms were re-extended by set_hashlock 60_000 ledgers ago, so they
+    // still carry most of that extension.
+    let terms_ttl = persistent_ttl(&env, &contract_id, &DataKey::EscrowTerms(escrow_id));
+    assert!(terms_ttl >= 130_000, "escrow terms ttl {terms_ttl} too low");
+
+    // A settlement proposal written now must also carry the extended TTL,
+    // not the short default entry lifetime.
+    client.propose_settlement(&escrow_id, &4_000);
+    let proposal_ttl = persistent_ttl(&env, &contract_id, &DataKey::SettlementProposal(escrow_id));
+    assert!(
+        proposal_ttl >= 199_000,
+        "settlement proposal ttl {proposal_ttl} was not extended"
+    );
+
+    // Advance beyond the default persistent entry lifetime: every
+    // auxiliary entry must still be readable.
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += 100_000;
+        ledger.timestamp += 100_000;
+    });
+    assert_eq!(client.get_hashlock(&escrow_id), hashlock);
+    assert_eq!(client.get_secondary_beneficiary(&escrow_id), secondary);
+    assert_eq!(client.get_settlement_proposal(&escrow_id).payer_bps, 4_000);
+    env.as_contract(&contract_id, || {
+        let terms: EscrowTerms = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowTerms(escrow_id))
+            .expect("escrow terms must remain readable after ledger advances");
+        assert_eq!(terms.hashlock, Some(hashlock.clone()));
+        assert_eq!(terms.secondary_beneficiary, Some(secondary.clone()));
+    });
 }

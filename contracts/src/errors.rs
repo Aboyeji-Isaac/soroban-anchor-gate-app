@@ -69,4 +69,12 @@ pub enum EscrowError {
     InvalidExtension = 46,
     /// An internal storage collection was read out of bounds, indicating corrupted state.
     StorageCorrupted = 47,
+    // Baseline repair: variants referenced by lib.rs but missing from the
+    // enum, which left `develop` unable to compile. The Soroban spec caps
+    // error enums at 50 cases, so only the three most distinct failures get
+    // new codes; the remaining missing names map onto existing variants at
+    // their call sites (see docs/contract-errors.md).
+    ContractPaused = 48,
+    BelowMinimumAmount = 49,
+    InvalidPauseDuration = 50,
 }

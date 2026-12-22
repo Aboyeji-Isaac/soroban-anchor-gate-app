@@ -127,7 +127,7 @@ pub struct SettlementProposal {
 }
 
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum DataKey {
     Admin,
     Treasury,
@@ -188,6 +188,9 @@ pub enum DataKey {
     EmergencyPauseState,
     // Minimum escrow amount floor per token (Issue 266)
     MinTokenAmount(Address),
+    // Admin-configurable escrow lock-duration bounds
+    MinLockDuration,
+    MaxLockDuration,
 }
 
 /// Emergency circuit-breaker state (Issue 46).
