@@ -7058,3 +7058,184 @@ fn test_non_positive_oracle_rate_rejected_with_specific_code() {
     );
     assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
 }
+
+#[test]
+fn test_refund_and_claim_refund_clear_rate_dispute_and_hashlock() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 30_000);
+    let keeper = Address::generate(&env);
+    client.init(&admin, &treasury, &0);
+
+    let secret1 = Bytes::from_slice(&env, b"refund-secret-1");
+    let hashlock1: BytesN<32> = env.crypto().sha256(&secret1).into();
+    let params1 = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: BytesN::from_array(&env, &[71; 32]),
+        lock_duration: 100,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock1),
+        secondary_beneficiary: None,
+    };
+    let id1 = client.create_escrow_with_params(&params1);
+
+    let secret2 = Bytes::from_slice(&env, b"refund-secret-2");
+    let hashlock2: BytesN<32> = env.crypto().sha256(&secret2).into();
+    let params2 = EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary,
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: BytesN::from_array(&env, &[72; 32]),
+        lock_duration: 100,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock2),
+        secondary_beneficiary: None,
+    };
+    let id2 = client.create_escrow_with_params(&params2);
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&DataKey::RateDispute(id1), &true);
+        env.storage().persistent().set(&DataKey::RateDispute(id2), &true);
+        assert!(env.storage().persistent().has(&DataKey::RateDispute(id1)));
+        assert!(env.storage().persistent().has(&DataKey::Hashlock(id1)));
+        assert!(env.storage().persistent().has(&DataKey::RateDispute(id2)));
+        assert!(env.storage().persistent().has(&DataKey::Hashlock(id2)));
+    });
+
+    env.ledger().with_mut(|l| l.timestamp += 150);
+
+    client.refund(&id1);
+    assert_eq!(client.get_escrow(&id1).status, EscrowStatus::Refunded);
+    assert_eq!(client.try_get_hashlock(&id1), Err(Ok(EscrowError::HashlockNotSet)));
+
+    client.claim_refund(&id2, &keeper);
+    assert_eq!(client.get_escrow(&id2).status, EscrowStatus::Refunded);
+    assert_eq!(client.try_get_hashlock(&id2), Err(Ok(EscrowError::HashlockNotSet)));
+
+    env.as_contract(&contract_id, || {
+        assert!(!env.storage().persistent().has(&DataKey::RateDispute(id1)));
+        assert!(!env.storage().persistent().has(&DataKey::Hashlock(id1)));
+        assert!(!env.storage().persistent().has(&DataKey::RateDispute(id2)));
+        assert!(!env.storage().persistent().has(&DataKey::Hashlock(id2)));
+    });
+}
+
+#[test]
+fn test_cancel_escrow_and_full_clawback_clear_auxiliary_keys() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 30_000);
+    client.init(&admin, &treasury, &0);
+
+    let secret1 = Bytes::from_slice(&env, b"cancel-secret-1");
+    let hashlock1: BytesN<32> = env.crypto().sha256(&secret1).into();
+    let id1 = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary: beneficiary.clone(),
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: BytesN::from_array(&env, &[73; 32]),
+        lock_duration: 100,
+        cancellation_penalty_bps: 500,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock1),
+        secondary_beneficiary: None,
+    });
+
+    let secret2 = Bytes::from_slice(&env, b"clawback-secret-2");
+    let hashlock2: BytesN<32> = env.crypto().sha256(&secret2).into();
+    let id2 = client.create_escrow_with_params(&EscrowInitParams {
+        payer: payer.clone(),
+        beneficiary,
+        token: token_client.address.clone(),
+        amount: 10_000,
+        profile_hash: BytesN::from_array(&env, &[74; 32]),
+        lock_duration: 100,
+        cancellation_penalty_bps: 0,
+        referrer: None,
+        committed_rate: None,
+        hashlock: Some(hashlock2),
+        secondary_beneficiary: None,
+    });
+
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&DataKey::RateDispute(id1), &true);
+        env.storage().persistent().set(&DataKey::RateDispute(id2), &true);
+    });
+
+    env.ledger().with_mut(|l| l.timestamp += 10);
+    client.cancel_escrow(&id1, &payer);
+    assert_eq!(client.get_escrow(&id1).status, EscrowStatus::Refunded);
+    assert_eq!(client.try_get_hashlock(&id1), Err(Ok(EscrowError::HashlockNotSet)));
+
+    // Partial clawback keeps the escrow Funded and preserves auxiliary keys.
+    client.handle_clawback(&id2, &4_000);
+    assert_eq!(client.get_escrow(&id2).status, EscrowStatus::Funded);
+    env.as_contract(&contract_id, || {
+        assert!(env.storage().persistent().has(&DataKey::RateDispute(id2)));
+        assert!(env.storage().persistent().has(&DataKey::Hashlock(id2)));
+    });
+
+    // Full remaining clawback reaches Refunded and clears auxiliary keys.
+    client.handle_clawback(&id2, &6_000);
+    assert_eq!(client.get_escrow(&id2).status, EscrowStatus::Refunded);
+    assert_eq!(client.try_get_hashlock(&id2), Err(Ok(EscrowError::HashlockNotSet)));
+
+    env.as_contract(&contract_id, || {
+        assert!(!env.storage().persistent().has(&DataKey::RateDispute(id1)));
+        assert!(!env.storage().persistent().has(&DataKey::Hashlock(id1)));
+        assert!(!env.storage().persistent().has(&DataKey::RateDispute(id2)));
+        assert!(!env.storage().persistent().has(&DataKey::Hashlock(id2)));
+    });
+}
+
+#[test]
+fn test_gas_benchmark_paginated_empty_and_bounded_cost() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, _) = setup_many_escrows(&env, 10);
+    let mut samples = std::vec::Vec::new();
+
+    let empty_zero_limit = client.get_escrows_paginated(&1, &0);
+    assert_eq!(empty_zero_limit.len(), 0);
+    let zero_limit_sample = record_gas(&env, "get_escrows_paginated", "limit=0 (short-circuit)");
+    samples.push(zero_limit_sample);
+
+    let empty_past_end = client.get_escrows_paginated(&11, &10);
+    assert_eq!(empty_past_end.len(), 0);
+    let past_end_sample = record_gas(&env, "get_escrows_paginated", "start_id>counter (empty)");
+    samples.push(past_end_sample);
+
+    let one_page = client.get_escrows_paginated(&1, &1);
+    assert_eq!(one_page.len(), 1);
+    let one_sample = record_gas(&env, "get_escrows_paginated", "limit=1");
+    samples.push(one_sample);
+
+    let full_page = client.get_escrows_paginated(&1, &10);
+    assert_eq!(full_page.len(), 10);
+    let ten_sample = record_gas(&env, "get_escrows_paginated", "limit=10");
+    samples.push(ten_sample);
+
+    assert!(
+        samples[0].cpu < samples[2].cpu,
+        "limit=0 short-circuit should use fewer CPU instructions than reading 1 record"
+    );
+    assert!(
+        samples[1].cpu < samples[2].cpu,
+        "empty out-of-range page should use fewer CPU instructions than reading 1 record"
+    );
+    assert!(samples[3].cpu > samples[2].cpu, "page of 10 should exceed cost of page of 1");
+
+    print_gas_table("get_escrows_paginated empty short-circuit vs populated", &samples);
+}
