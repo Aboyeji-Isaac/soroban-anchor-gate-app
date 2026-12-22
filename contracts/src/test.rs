@@ -7103,8 +7103,12 @@ fn test_refund_and_claim_refund_clear_rate_dispute_and_hashlock() {
     let id2 = client.create_escrow_with_params(&params2);
 
     env.as_contract(&contract_id, || {
-        env.storage().persistent().set(&DataKey::RateDispute(id1), &true);
-        env.storage().persistent().set(&DataKey::RateDispute(id2), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RateDispute(id1), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RateDispute(id2), &true);
         assert!(env.storage().persistent().has(&DataKey::RateDispute(id1)));
         assert!(env.storage().persistent().has(&DataKey::Hashlock(id1)));
         assert!(env.storage().persistent().has(&DataKey::RateDispute(id2)));
@@ -7115,11 +7119,17 @@ fn test_refund_and_claim_refund_clear_rate_dispute_and_hashlock() {
 
     client.refund(&id1);
     assert_eq!(client.get_escrow(&id1).status, EscrowStatus::Refunded);
-    assert_eq!(client.try_get_hashlock(&id1), Err(Ok(EscrowError::HashlockNotSet)));
+    assert_eq!(
+        client.try_get_hashlock(&id1),
+        Err(Ok(EscrowError::HashlockNotSet))
+    );
 
     client.claim_refund(&id2, &keeper);
     assert_eq!(client.get_escrow(&id2).status, EscrowStatus::Refunded);
-    assert_eq!(client.try_get_hashlock(&id2), Err(Ok(EscrowError::HashlockNotSet)));
+    assert_eq!(
+        client.try_get_hashlock(&id2),
+        Err(Ok(EscrowError::HashlockNotSet))
+    );
 
     env.as_contract(&contract_id, || {
         assert!(!env.storage().persistent().has(&DataKey::RateDispute(id1)));
@@ -7170,14 +7180,21 @@ fn test_cancel_escrow_and_full_clawback_clear_auxiliary_keys() {
     });
 
     env.as_contract(&contract_id, || {
-        env.storage().persistent().set(&DataKey::RateDispute(id1), &true);
-        env.storage().persistent().set(&DataKey::RateDispute(id2), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RateDispute(id1), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::RateDispute(id2), &true);
     });
 
     env.ledger().with_mut(|l| l.timestamp += 10);
     client.cancel_escrow(&id1, &payer);
     assert_eq!(client.get_escrow(&id1).status, EscrowStatus::Refunded);
-    assert_eq!(client.try_get_hashlock(&id1), Err(Ok(EscrowError::HashlockNotSet)));
+    assert_eq!(
+        client.try_get_hashlock(&id1),
+        Err(Ok(EscrowError::HashlockNotSet))
+    );
 
     // Partial clawback keeps the escrow Funded and preserves auxiliary keys.
     client.handle_clawback(&id2, &4_000);
@@ -7190,7 +7207,10 @@ fn test_cancel_escrow_and_full_clawback_clear_auxiliary_keys() {
     // Full remaining clawback reaches Refunded and clears auxiliary keys.
     client.handle_clawback(&id2, &6_000);
     assert_eq!(client.get_escrow(&id2).status, EscrowStatus::Refunded);
-    assert_eq!(client.try_get_hashlock(&id2), Err(Ok(EscrowError::HashlockNotSet)));
+    assert_eq!(
+        client.try_get_hashlock(&id2),
+        Err(Ok(EscrowError::HashlockNotSet))
+    );
 
     env.as_contract(&contract_id, || {
         assert!(!env.storage().persistent().has(&DataKey::RateDispute(id1)));
@@ -7235,7 +7255,13 @@ fn test_gas_benchmark_paginated_empty_and_bounded_cost() {
         samples[1].cpu < samples[2].cpu,
         "empty out-of-range page should use fewer CPU instructions than reading 1 record"
     );
-    assert!(samples[3].cpu > samples[2].cpu, "page of 10 should exceed cost of page of 1");
+    assert!(
+        samples[3].cpu > samples[2].cpu,
+        "page of 10 should exceed cost of page of 1"
+    );
 
-    print_gas_table("get_escrows_paginated empty short-circuit vs populated", &samples);
+    print_gas_table(
+        "get_escrows_paginated empty short-circuit vs populated",
+        &samples,
+    );
 }
