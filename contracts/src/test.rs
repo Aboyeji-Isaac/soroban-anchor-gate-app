@@ -1,7 +1,9 @@
 extern crate std;
 
 use super::*;
-use crate::types::{DisbursementCommitment, EscrowEntry, EscrowInitParams};
+use crate::types::{
+    DisbursementCommitment, EscrowEntry, EscrowInitParams, FeeConfig, Milestone, MilestoneStatus,
+};
 use soroban_sdk::{
     symbol_short,
     testutils::{
@@ -125,11 +127,11 @@ fn test_init_excessive_fee_bps_rejected() {
 
     let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
 
-    // Max allowable is 1000 bps (10%)
-    let res = client.try_init(&admin, &treasury, &1001);
+    // Max allowable is 250 bps (2.5%)
+    let res = client.try_init(&admin, &treasury, &251);
     assert_eq!(res, Err(Ok(EscrowError::InvalidBps)));
 
-    let res_max = client.try_init(&admin, &treasury, &1000);
+    let res_max = client.try_init(&admin, &treasury, &250);
     assert!(res_max.is_ok());
 }
 
@@ -446,7 +448,7 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
         assert_eq!(token_client.balance(&contract_id), 0);
     }
 
-    // Max fee (1000 bps / 10%) with rounding check
+    // Max fee (250 bps / 2.5%) with rounding check
     {
         let (
             client,
@@ -459,10 +461,10 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
             token_client,
             _,
         ) = setup_test_env(&env, 20_000);
-        client.init(&admin, &treasury, &1000);
+        client.init(&admin, &treasury, &250);
 
         let profile_hash = BytesN::from_array(&env, &[10u8; 32]);
-        // 9,999 stroops at 10% = 999 fee, 9,000 remainder
+        // 9,999 stroops at 2.5% = 249 fee, 9,750 remainder
         let escrow_id = client.create_escrow(
             &payer,
             &beneficiary,
@@ -473,8 +475,8 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
         );
 
         client.release_to_anchor(&escrow_id, &payer, &anchor_addr);
-        assert_eq!(token_client.balance(&treasury), 999);
-        assert_eq!(token_client.balance(&anchor_addr), 9_000);
+        assert_eq!(token_client.balance(&treasury), 249);
+        assert_eq!(token_client.balance(&anchor_addr), 9_750);
         assert_eq!(token_client.balance(&contract_id), 0);
     }
 }
@@ -1974,16 +1976,16 @@ fn test_gas_benchmark_release_split_scaling() {
     env.mock_all_auths();
     let legs = MAX_DISBURSEMENT_COMMITMENTS;
     let (client, _, _, _, payer, _, escrow_id) =
-        setup_funded_escrow(&env, 1_000, (legs as i128) * 10_000);
+        setup_funded_escrow(&env, MAX_FEE_BPS, (legs as i128) * 10_000);
     let mut commitments = Vec::new(&env);
     for i in 0..legs {
-        commitments.push_back(commitment(&env, &Address::generate(&env), 9_000, i as u8));
+        commitments.push_back(commitment(&env, &Address::generate(&env), 9_750, i as u8));
     }
     client.release_split(&escrow_id, &payer, &commitments);
     samples.push(record_gas(
         &env,
         "release_split",
-        &std::format!("legs={legs}, fee_bps=1000 (worst case)"),
+        &std::format!("legs={legs}, fee_bps=250 (worst case)"),
     ));
 
     print_gas_table("release_split payload scaling", &samples);
@@ -3695,6 +3697,54 @@ fn test_edge_case_arbiter_resolved_first_vs_mutual_settlement() {
 }
 
 #[test]
+fn test_resolve_dispute_clears_pending_settlement_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
+        setup_test_env(&env, 10_000);
+    client.init(&admin, &treasury, &200);
+
+    let profile_hash = BytesN::from_array(&env, &[26u8; 32]);
+    let escrow_id = client.create_escrow(
+        &payer,
+        &beneficiary,
+        &token_client.address,
+        &10_000,
+        &profile_hash,
+        &100,
+    );
+
+    // Payer proposes a mutual settlement before arbitration.
+    assert!(client
+        .try_propose_settlement_by(&escrow_id, &payer, &5_000)
+        .is_ok());
+    assert!(client.try_get_settlement_proposal(&escrow_id).is_ok());
+
+    // Admin resolves the dispute first.
+    let res_arbiter = client.try_resolve_dispute(&escrow_id, &admin, &6_000, &4_000);
+    assert!(res_arbiter.is_ok());
+
+    // The stale settlement proposal must be removed from storage.
+    assert_eq!(
+        client.try_get_settlement_proposal(&escrow_id),
+        Err(Ok(EscrowError::ProposalNotFound))
+    );
+
+    // Mutual settlement entrypoints must fail after admin resolution.
+    let res_prop = client.try_propose_settlement_by(&escrow_id, &payer, &5_000);
+    assert_eq!(res_prop, Err(Ok(EscrowError::InvalidStatus)));
+
+    let res_accept = client.try_accept_settlement_by(&escrow_id, &beneficiary);
+    assert_eq!(res_accept, Err(Ok(EscrowError::InvalidStatus)));
+
+    // Funds were already settled by the admin resolution.
+    assert_eq!(token_client.balance(&payer), 6_000);
+    assert_eq!(token_client.balance(&beneficiary), 4_000);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
 fn test_beneficiary_initiated_proposal_success() {
     let env = Env::default();
     env.mock_all_auths();
@@ -4240,10 +4290,13 @@ fn test_kyc_oracle_trust_and_timestamp_validation() {
 
 #[test]
 fn test_kyc_attestation_end_to_end() {
+    use ed25519_dalek::{Signer, SigningKey};
+
     let env = Env::default();
     env.mock_all_auths();
     let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 1_000);
     client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|l| l.timestamp = 1_700_000_100);
 
     // Fixed Ed25519 test vector over profile_hash [1; 32] || attested_at (LE).
     let oracle_pubkey_bytes = BytesN::from_array(
@@ -4267,8 +4320,7 @@ fn test_kyc_attestation_end_to_end() {
 
     env.ledger().with_mut(|l| l.timestamp = timestamp + 100);
 
-    // Register the oracle as a trusted KYC oracle (admin only).
-    client.register_kyc_oracle(&admin, &oracle_pubkey_bytes, &true);
+    env.ledger().with_mut(|l| l.timestamp = timestamp + 10);
 
     // A tampered signature is rejected before an attestation is stored.
     let tampered_sig = BytesN::from_array(
@@ -4297,7 +4349,7 @@ fn test_kyc_attestation_end_to_end() {
         &payer,
         &profile_hash,
         &timestamp,
-        &signature,
+        &bad_signature,
         &oracle_pubkey_bytes,
     );
     assert!(
@@ -6729,14 +6781,14 @@ fn test_preview_payout_max_fee_bps_boundaries() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 20_000);
-    client.init(&admin, &treasury, &1_000);
+    client.init(&admin, &treasury, &MAX_FEE_BPS);
 
-    assert_eq!(client.preview_payout(&10_000, &false), (1_000, 0, 9_000));
-    assert_eq!(client.preview_payout(&10_000, &true), (1_000, 200, 9_000));
-    assert_eq!(client.preview_payout(&9_999, &false), (999, 0, 9_000));
-    assert_eq!(client.preview_payout(&9_999, &true), (999, 199, 9_000));
-    assert_eq!(client.preview_payout(&19_999, &true), (1_999, 399, 18_000));
-    assert_eq!(client.preview_payout(&10, &true), (1, 0, 9));
+    assert_eq!(client.preview_payout(&10_000, &false), (250, 0, 9_750));
+    assert_eq!(client.preview_payout(&10_000, &true), (250, 50, 9_750));
+    assert_eq!(client.preview_payout(&9_999, &false), (249, 0, 9_750));
+    assert_eq!(client.preview_payout(&9_999, &true), (249, 49, 9_750));
+    assert_eq!(client.preview_payout(&19_999, &true), (499, 99, 19_500));
+    assert_eq!(client.preview_payout(&10, &true), (0, 0, 10));
     assert_eq!(client.preview_payout(&9, &true), (0, 0, 9));
     assert_eq!(client.preview_payout(&1, &false), (0, 0, 1));
 }

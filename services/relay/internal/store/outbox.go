@@ -41,6 +41,7 @@ type OutboxEvent struct {
 type OutboxStore interface {
 	InsertLedgerEventsAtomic(ctx context.Context, ledgerSeq uint32, events []OutboxEvent) error
 	FetchPendingBatch(ctx context.Context, batchSize int) ([]OutboxEvent, error)
+	CountPending(ctx context.Context) (int, error)
 	MarkEventProcessing(ctx context.Context, eventID string) error
 	MarkEventCompleted(ctx context.Context, eventID string) error
 	MarkEventFailed(ctx context.Context, eventID string, reason string) error
@@ -167,6 +168,24 @@ func (s *PostgresOutboxStore) FetchPendingBatch(ctx context.Context, batchSize i
 	}
 
 	return events, rows.Err()
+}
+
+// CountPending returns the total number of outbox events still awaiting
+// delivery. The predicate mirrors FetchPendingBatch exactly so the reported
+// backlog is the work the worker will actually pick up, not every non-completed
+// row; retry-exhausted events are excluded because no amount of waiting will
+// drain them. The query is served by idx_outbox_events_status_created.
+func (s *PostgresOutboxStore) CountPending(ctx context.Context) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM outbox_events
+		WHERE status IN ('pending', 'failed') AND retry_count < max_retries
+	`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count pending outbox_events: %w", err)
+	}
+	return count, nil
 }
 
 // MarkEventProcessing transitions an event to processing state.
@@ -356,6 +375,21 @@ func (m *MemoryOutboxStore) FetchPendingBatch(_ context.Context, batchSize int) 
 		}
 	}
 	return batch, nil
+}
+
+// CountPending returns the number of in-memory events awaiting delivery, using
+// the same predicate as FetchPendingBatch.
+func (m *MemoryOutboxStore) CountPending(_ context.Context) (int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	count := 0
+	for _, ev := range m.events {
+		if (ev.Status == OutboxStatusPending || ev.Status == OutboxStatusFailed) && ev.RetryCount < ev.MaxRetries {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func (m *MemoryOutboxStore) MarkEventProcessing(_ context.Context, eventID string) error {

@@ -103,4 +103,78 @@ describe("pollTransactionStatus", () => {
     );
     await assert.rejects(pollTransactionStatus(txHash), /config or server/);
   });
+
+  test("rejects immediately when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+
+    await assert.rejects(
+      pollTransactionStatus(txHash, {
+        server: {
+          getTransaction: async () => {
+            calls++;
+            return { status: "SUCCESS", ledger: 1 };
+          },
+        } as never,
+        signal: controller.signal,
+      }),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.name === "AbortError" &&
+        /aborted/.test(error.message)
+    );
+    assert.strictEqual(calls, 0);
+  });
+
+  test("clears the pending timer and rejects when aborted during backoff sleep", async () => {
+    const controller = new AbortController();
+    const originalSetTimeout = globalThis.setTimeout;
+    const originalClearTimeout = globalThis.clearTimeout;
+    let scheduledHandle: unknown;
+    let clearedHandle: unknown;
+    let calls = 0;
+
+    globalThis.setTimeout = ((handler: () => void, ms?: number) =>
+      (scheduledHandle = originalSetTimeout(
+        handler,
+        ms
+      ))) as unknown as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: unknown) => {
+      clearedHandle = handle;
+      originalClearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+    }) as unknown as typeof clearTimeout;
+
+    try {
+      const polling = pollTransactionStatus(txHash, {
+        server: {
+          getTransaction: async () => {
+            calls++;
+            return { status: "PENDING" };
+          },
+        } as never,
+        signal: controller.signal,
+        timeoutMs: 60_000,
+        initialDelayMs: 60_000,
+      });
+
+      // Let the first poll resolve and the backoff timer be scheduled.
+      await new Promise<void>((resolve) => originalSetTimeout(resolve, 0));
+      assert.ok(scheduledHandle, "expected a backoff timer to be scheduled");
+
+      controller.abort();
+
+      await assert.rejects(
+        polling,
+        (error: unknown) =>
+          error instanceof Error && error.name === "AbortError"
+      );
+      assert.strictEqual(clearedHandle, scheduledHandle);
+      assert.strictEqual(calls, 1);
+    } finally {
+      controller.abort();
+      globalThis.setTimeout = originalSetTimeout;
+      globalThis.clearTimeout = originalClearTimeout;
+    }
+  });
 });
