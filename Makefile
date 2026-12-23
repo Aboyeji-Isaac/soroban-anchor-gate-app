@@ -1,6 +1,6 @@
 # SorobanAnchor Gate Monorepo Makefile
 
-.PHONY: all install dev build build-contracts build-client build-web build-relay test test-contracts test-client test-web test-relay lint clean help
+.PHONY: all install dev build build-contracts build-client build-web build-relay test test-contracts test-client test-web test-relay lint clean help optimize-contracts verify-contracts reproducible-contracts-build
 
 all: build
 
@@ -17,6 +17,48 @@ build: build-contracts build-client build-web build-relay
 
 build-contracts:
 	cd contracts && $(MAKE) build
+
+# Build the contract with `stellar contract optimize` to strip debug symbols
+optimize-contracts:
+	cd contracts && $(MAKE) build-optimized
+
+# Assert the release and optimized WASM artifacts respect Stellar's 64 KB code ceiling
+WASM_MAX_BYTES ?= 65536
+WASM_OUT_DIR := contracts/target/wasm32-unknown-unknown/release
+WASM_BASE := soroban_anchor_escrow
+
+define sha256_file
+( command -v sha256sum >/dev/null 2>&1 && sha256sum "$(1)" | cut -d' ' -f1 ) || \
+( command -v shasum >/dev/null 2>&1 && shasum -a 256 "$(1)" | cut -d' ' -f1 ) || \
+openssl dgst -sha256 "$(1)" | awk '{print $$NF}'
+endef
+
+verify-contracts:
+	@for file in $(WASM_OUT_DIR)/$(WASM_BASE).wasm $(WASM_OUT_DIR)/$(WASM_BASE).optimized.wasm; do \
+		if [ ! -f "$$file" ]; then echo "Missing WASM artifact: $$file"; exit 1; fi; \
+		size=$$(wc -c < "$$file" | tr -d ' '); \
+		echo "$$(basename "$$file"): $${size} bytes"; \
+		if [ "$$size" -gt "$(WASM_MAX_BYTES)" ]; then \
+			echo "ERROR: $$file exceeds the $(WASM_MAX_BYTES) byte limit"; exit 1; \
+		fi; \
+	done
+	@cd $(WASM_OUT_DIR) && { \
+		echo "$$($(call sha256_file,$(WASM_BASE).wasm))  $(WASM_BASE).wasm"; \
+		echo "$$($(call sha256_file,$(WASM_BASE).optimized.wasm))  $(WASM_BASE).optimized.wasm"; \
+	} | tee SHA256SUMS.txt
+
+# Rebuild the release WASM from scratch and prove the SHA-256 digest is stable
+reproducible-contracts-build:
+	@cd contracts && \
+	cargo build --target wasm32-unknown-unknown --release >/dev/null && \
+	first=$$($(call sha256_file,target/wasm32-unknown-unknown/release/$(WASM_BASE).wasm)) && \
+	cargo clean >/dev/null && \
+	cargo build --target wasm32-unknown-unknown --release >/dev/null && \
+	second=$$($(call sha256_file,target/wasm32-unknown-unknown/release/$(WASM_BASE).wasm)) && \
+	echo "First build:  $$first" && \
+	echo "Second build: $$second" && \
+	if [ "$$first" != "$$second" ]; then echo "ERROR: WASM build is not reproducible"; exit 1; fi && \
+	echo "Reproducible build hash verified."
 
 build-client:
 	cd packages/contract-client && npm run build
@@ -58,6 +100,9 @@ help:
 	@echo "  make install         - Run install.sh and install all dependencies"
 	@echo "  make dev             - Start Next.js web interface and Go relay"
 	@echo "  make build           - Build contracts WASM, SDK, web, and relay"
+	@echo "  make optimize-contracts          - Optimize contract WASM with stellar contract optimize"
+	@echo "  make verify-contracts            - Check WASM size limits and write SHA-256 checksums"
+	@echo "  make reproducible-contracts-build - Verify the release WASM build hash is reproducible"
 	@echo "  make test            - Run all automated test suites"
 	@echo "  make test-contracts  - Run Soroban smart contract tests"
 	@echo "  make test-web        - Run Next.js web application tests"
