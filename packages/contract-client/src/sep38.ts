@@ -87,8 +87,44 @@ export interface AnchorQuoteRequestOptions {
   authToken?: string;
   /** Additional HTTP headers to include on both discovery and quote requests. */
   headers?: Record<string, string>;
+  /**
+   * Maximum duration in milliseconds for each HTTP request before it is
+   * aborted. Defaults to {@link SEP38_DEFAULT_TIMEOUT_MS} (10,000 ms).
+   */
+  timeoutMs?: number;
   /** Optional abort signal used to cancel discovery and quote requests. */
   signal?: AbortSignal;
+}
+
+/** Default per-request timeout for SEP-38 discovery and quote HTTP calls. */
+export const SEP38_DEFAULT_TIMEOUT_MS = 10_000;
+
+/**
+ * Typed transport error thrown when a SEP-38 request fails before an HTTP
+ * response is received, or when the caller aborts the request.
+ */
+export class Sep38NetworkError extends Error {
+  constructor(
+    message: string,
+    public readonly url?: string,
+    public readonly cause?: unknown
+  ) {
+    super(message);
+    this.name = "Sep38NetworkError";
+  }
+}
+
+/**
+ * Typed timeout error thrown when a SEP-38 request exceeds {@link AnchorQuoteRequestOptions.timeoutMs}.
+ */
+export class Sep38TimeoutError extends Error {
+  constructor(
+    public readonly url: string,
+    public readonly timeoutMs: number
+  ) {
+    super(`Request to ${url} timed out after ${timeoutMs}ms`);
+    this.name = "Sep38TimeoutError";
+  }
 }
 
 interface RequestResult {
@@ -379,43 +415,122 @@ function parseQuote(
   };
 }
 
+function resolveTimeoutMs(timeoutMs: number | undefined): number {
+  const value = timeoutMs ?? SEP38_DEFAULT_TIMEOUT_MS;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error("timeoutMs must be a positive finite number");
+  }
+  return value;
+}
+
 async function request(
   fetchImpl: typeof fetch,
   url: URL,
   options: AnchorQuoteRequestOptions,
   accept: string
 ): Promise<RequestResult> {
-  let response: Response;
-  try {
-    response = await fetchImpl(url, {
-      method: "GET",
-      headers: {
-        Accept: accept,
-        ...(options.authToken === undefined
-          ? {}
-          : { Authorization: `Bearer ${options.authToken}` }),
-        ...options.headers,
-      },
-      signal: options.signal,
-    });
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Request to ${url.toString()} failed: ${detail}`);
+  const timeoutMs = resolveTimeoutMs(options.timeoutMs);
+  const urlText = url.toString();
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const callerSignal = options.signal;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal !== undefined) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
   }
 
-  let body: string;
-  try {
-    body = await response.text();
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`Failed to read response from ${url.toString()}: ${detail}`);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const abortError = (): Sep38TimeoutError | Sep38NetworkError =>
+    timedOut
+      ? new Sep38TimeoutError(urlText, timeoutMs)
+      : new Sep38NetworkError(`Request to ${urlText} was aborted`, urlText);
+
+  let rejectAbort: ((reason: Error) => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
+  });
+  const onControllerAbort = () => rejectAbort?.(abortError());
+  if (controller.signal.aborted) {
+    onControllerAbort();
+  } else {
+    controller.signal.addEventListener("abort", onControllerAbort, { once: true });
   }
 
-  return {
-    status: response.status,
-    statusText: response.statusText,
-    body,
-  };
+  try {
+    let response: Response;
+    try {
+      response = await Promise.race([
+        fetchImpl(url, {
+          method: "GET",
+          headers: {
+            Accept: accept,
+            ...(options.authToken === undefined
+              ? {}
+              : { Authorization: `Bearer ${options.authToken}` }),
+            ...options.headers,
+          },
+          signal: controller.signal,
+        }),
+        abortPromise,
+      ]);
+    } catch (error) {
+      if (
+        error instanceof Sep38TimeoutError ||
+        error instanceof Sep38NetworkError
+      ) {
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        throw abortError();
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Sep38NetworkError(
+        `Request to ${urlText} failed: ${detail}`,
+        urlText,
+        error
+      );
+    }
+
+    let body: string;
+    try {
+      body = await Promise.race([response.text(), abortPromise]);
+    } catch (error) {
+      if (
+        error instanceof Sep38TimeoutError ||
+        error instanceof Sep38NetworkError
+      ) {
+        throw error;
+      }
+      if (controller.signal.aborted) {
+        throw abortError();
+      }
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Sep38NetworkError(
+        `Failed to read response from ${urlText}: ${detail}`,
+        urlText,
+        error
+      );
+    }
+
+    return {
+      status: response.status,
+      statusText: response.statusText,
+      body,
+    };
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+    controller.signal.removeEventListener("abort", onControllerAbort);
+  }
 }
 
 function errorMessageFromBody(body: string, fallback: string): string {
