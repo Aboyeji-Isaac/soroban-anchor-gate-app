@@ -102,6 +102,13 @@ Each returned row costs one persistent-storage read plus record decoding. The pa
 
 **Marginal cost per row:** ≈ 31,000 CPU instructions and ≈ 3,300 bytes.
 
+#### Profiling Findings (`#272`)
+
+- **Short-circuit empty limits before storage reads:** Checking `limit.min(MAX_PAGE_SIZE) == 0` up front avoids reading `DataKey::EscrowCounter` from instance storage or allocating a host `Vec` handle on `limit = 0` calls.
+- **Defer result `Vec` allocation:** `Vec::new(&env)` is created only after confirming `first <= counter` so out-of-range queries incur no wasted host collection allocation.
+- **Reuse persistent storage handle and avoid clones:** Hoisting `env.storage().persistent()` outside the `first..=last` loop avoids repeated handle acquisition on every iteration, and fetched `EscrowRecord` values are moved directly into `EscrowEntry` without temporary clones. (`soroban_sdk::Vec` is a host-managed proxy without a `with_capacity` constructor in `#![no_std]`.)
+- **Empirical baseline & regression checks:** Measured alongside `test_gas_benchmark_paginated_query_scaling` and `test_gas_benchmark_paginated_empty_and_bounded_cost` in `contracts/src/test.rs` via `cargo test gas_benchmark -- --nocapture --test-threads=1`. Note that the table values above remain the recorded reference baseline prior to local re-profiling.
+
 > **Analysis**: The most expensive entrypoint in its worst configuration (`release_split`, 10 legs plus treasury fee) uses **1.77% of the mainnet CPU limit and 0.66% of the memory limit**. That is about 14× inside the 25% headroom target. Both new loops have hard upper bounds, so no caller-supplied payload can exhaust the transaction budget.
 
 ---

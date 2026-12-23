@@ -390,6 +390,19 @@ impl EscrowGate {
             .set(&DataKey::Escrow(escrow_id), record);
     }
 
+    /// Clears temporary dispute and hashlock auxiliary keys once an escrow reaches `Refunded`.
+    fn clear_refund_auxiliary_keys(env: &Env, escrow_id: u64) {
+        let persistent = env.storage().persistent();
+        let rate_dispute_key = DataKey::RateDispute(escrow_id);
+        if persistent.has(&rate_dispute_key) {
+            persistent.remove(&rate_dispute_key);
+        }
+        let hashlock_key = DataKey::Hashlock(escrow_id);
+        if persistent.has(&hashlock_key) {
+            persistent.remove(&hashlock_key);
+        }
+    }
+
     /// Emits a standardized Soroban SDK v22 indexed contract event for escrow
     /// lifecycle transitions to support uniform downstream ingestion.
     ///
@@ -1328,6 +1341,7 @@ impl EscrowGate {
 
         Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
         Self::save_escrow_record(&env, escrow_id, &mut record);
+        Self::clear_refund_auxiliary_keys(&env, escrow_id);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2067,6 +2081,7 @@ impl EscrowGate {
 
         Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
         Self::save_escrow_record(&env, escrow_id, &mut record);
+        Self::clear_refund_auxiliary_keys(&env, escrow_id);
         env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
@@ -2258,6 +2273,9 @@ impl EscrowGate {
         };
 
         Self::save_escrow_record(&env, escrow_id, &mut record);
+        if record.status == EscrowStatus::Refunded {
+            Self::clear_refund_auxiliary_keys(&env, escrow_id);
+        }
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -2295,6 +2313,9 @@ impl EscrowGate {
                 Self::transition_escrow_status(&env, &mut record, EscrowStatus::Refunded)?;
             }
             Self::save_escrow_record(&env, escrow_id, &mut record);
+            if balance == 0 {
+                Self::clear_refund_auxiliary_keys(&env, escrow_id);
+            }
             env.storage().persistent().extend_ttl(
                 &key,
                 PERSISTENT_EXTEND_TTL_THRESHOLD,
@@ -3633,7 +3654,10 @@ impl EscrowGate {
 
     /// Paginated, read-only audit export of escrow records.
     pub fn get_escrows_paginated(env: Env, start_id: u64, limit: u32) -> Vec<EscrowEntry> {
-        let mut page: Vec<EscrowEntry> = Vec::new(&env);
+        let effective_limit = limit.min(MAX_PAGE_SIZE) as u64;
+        if effective_limit == 0 {
+            return Vec::new(&env);
+        }
 
         let counter: u64 = env
             .storage()
@@ -3641,20 +3665,18 @@ impl EscrowGate {
             .get(&DataKey::EscrowCounter)
             .unwrap_or(0);
 
-        let effective_limit = limit.min(MAX_PAGE_SIZE) as u64;
         let first = start_id.max(1);
-        if effective_limit == 0 || first > counter {
-            return page;
+        if first > counter {
+            return Vec::new(&env);
         }
 
         let last = (first - 1).saturating_add(effective_limit).min(counter);
+        let persistent = env.storage().persistent();
+        let mut page: Vec<EscrowEntry> = Vec::new(&env);
 
         for escrow_id in first..=last {
-            if let Some(record) = env
-                .storage()
-                .persistent()
-                .get::<DataKey, EscrowRecord>(&DataKey::Escrow(escrow_id))
-            {
+            let key = DataKey::Escrow(escrow_id);
+            if let Some(record) = persistent.get::<DataKey, EscrowRecord>(&key) {
                 page.push_back(EscrowEntry { escrow_id, record });
             }
         }
