@@ -133,6 +133,41 @@ jobs:
           cd apps/web
           npm run build
 
+      - name: Verify Production Bundle Has No Secret Keys
+        run: |
+          set -euo pipefail
+
+          scan_dir() {
+            local target="$1"
+            if [ ! -d "$target" ]; then
+              echo "::error::Expected build output directory '$target' does not exist."
+              return 2
+            fi
+            if grep -rEn 'S[A-Z2-7]{55}' "$target"; then
+              return 1
+            fi
+            return 0
+          }
+
+          # Self-test: the scanner must fail when a dummy Stellar secret seed is present.
+          self_test_dir="$(mktemp -d)"
+          trap 'rm -rf "$self_test_dir"' EXIT
+          # Build the dummy seed at runtime so this workflow contains no secret-like literal.
+          dummy_seed="$(printf 'S%s' "$(printf 'A%.0s' $(seq 1 55))")"
+          printf 'export const leakedKey = "%s";\n' "$dummy_seed" > "$self_test_dir/leak.js"
+          if scan_dir "$self_test_dir" > /dev/null 2>&1; then
+            echo "::error::Secret leak scanner self-test failed: dummy seed was not detected."
+            exit 1
+          fi
+          echo "Secret leak scanner self-test passed: dummy seed was detected."
+
+          # Assert `grep -rn 'S[A-Z2-7]{55}' apps/web/.next` returns zero matches.
+          if ! scan_dir "apps/web/.next"; then
+            echo "::error::Stellar secret key pattern S[A-Z2-7]{55} found in apps/web/.next build output."
+            exit 1
+          fi
+          echo "No Stellar secret keys found in apps/web/.next."
+
   go-relay-checks:
     name: Go Relay Service Checks
     runs-on: ubuntu-latest

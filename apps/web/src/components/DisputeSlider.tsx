@@ -6,7 +6,10 @@ import { Scale } from "lucide-react";
 
 export const MAX_BPS = 10000;
 export const SLIDER_STEP = 500;
+export const PAGE_STEP = MAX_BPS / 10;
 export const DEFAULT_PAYER_BPS = 6000;
+export const PERCENT_MIN = 0;
+export const PERCENT_MAX = 100;
 
 export interface DisputeSplit {
   payerPct: number;
@@ -46,6 +49,66 @@ export type DisputeAction =
   | { type: "submitFailure"; error: string }
   | { type: "reset" }
   | { type: "addEvidence"; evidence: DisputeEvidence };
+
+export function clampBps(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(Math.max(Math.round(value), 0), MAX_BPS);
+}
+
+export function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) {
+    return PERCENT_MIN;
+  }
+  return Math.min(Math.max(value, PERCENT_MIN), PERCENT_MAX);
+}
+
+export function percentToBps(percent: number): number {
+  return clampBps(clampPercent(percent) * 100);
+}
+
+export function bpsToPercentInput(bps: number): string {
+  return String(Number((clampBps(bps) / 100).toFixed(2)));
+}
+
+export function parsePercentInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return null;
+  }
+  return clampPercent(parsed);
+}
+
+/**
+ * Applies a keyboard increment/decrement to the payer share and returns the
+ * clamped basis-point value. Returns `null` for keys that are not handled.
+ */
+export function stepPayerBps(currentBps: number, key: string): number | null {
+  const current = clampBps(currentBps);
+  switch (key) {
+    case "ArrowLeft":
+    case "ArrowDown":
+      return clampBps(current - SLIDER_STEP);
+    case "ArrowRight":
+    case "ArrowUp":
+      return clampBps(current + SLIDER_STEP);
+    case "PageDown":
+      return clampBps(current - PAGE_STEP);
+    case "PageUp":
+      return clampBps(current + PAGE_STEP);
+    case "Home":
+      return 0;
+    case "End":
+      return MAX_BPS;
+    default:
+      return null;
+  }
+}
 
 export function computeSplit(payerBps: number): DisputeSplit {
   const p = Math.min(Math.max(payerBps, 0), MAX_BPS);
@@ -141,8 +204,64 @@ export function DisputeSlider({
   onChange,
   className,
 }: DisputeSliderProps) {
-  const { payerPct, beneficiaryPct } = computeSplit(payerBps);
+  const safePayerBps = clampBps(payerBps);
+  const { payerPct, beneficiaryPct } = computeSplit(safePayerBps);
   const sliderId = React.useId();
+  const percentInputId = `${sliderId}-percent`;
+  const percentInputRef = React.useRef<HTMLInputElement>(null);
+
+  React.useEffect(() => {
+    if (percentInputRef.current) {
+      percentInputRef.current.value = bpsToPercentInput(safePayerBps);
+    }
+  }, [safePayerBps]);
+
+  const commitBps = (nextBps: number) => {
+    onChange(clampBps(nextBps));
+  };
+
+  const syncPercentField = (nextBps: number) => {
+    if (percentInputRef.current) {
+      percentInputRef.current.value = bpsToPercentInput(nextBps);
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    const nextBps = stepPayerBps(safePayerBps, e.key);
+    if (nextBps === null) {
+      return;
+    }
+    e.preventDefault();
+    commitBps(nextBps);
+    syncPercentField(nextBps);
+  };
+
+  const handleRangeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const nextBps = clampBps(Number(e.target.value));
+    commitBps(nextBps);
+    syncPercentField(nextBps);
+  };
+
+  const handlePercentChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    const parsed = parsePercentInput(raw);
+    if (parsed === null) {
+      return;
+    }
+    const nextBps = percentToBps(parsed);
+    if (parsed <= PERCENT_MIN || parsed >= PERCENT_MAX) {
+      e.currentTarget.value = bpsToPercentInput(nextBps);
+    }
+    commitBps(nextBps);
+  };
+
+  const handlePercentBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+    const parsed = parsePercentInput(e.currentTarget.value);
+    const nextBps = parsed === null ? safePayerBps : percentToBps(parsed);
+    e.currentTarget.value = bpsToPercentInput(nextBps);
+    commitBps(nextBps);
+  };
+
   return (
     <Card className={className}>
       <CardHeader>
@@ -175,12 +294,13 @@ export function DisputeSlider({
             min="0"
             max={MAX_BPS}
             step={SLIDER_STEP}
-            value={payerBps}
-            onChange={(e) => onChange(Number(e.target.value))}
+            value={safePayerBps}
+            onChange={handleRangeChange}
+            onKeyDown={handleKeyDown}
             aria-label="Settlement split percentage for payer"
             aria-valuemin={0}
             aria-valuemax={MAX_BPS}
-            aria-valuenow={payerBps}
+            aria-valuenow={safePayerBps}
             aria-valuetext={`${payerPct.toFixed(0)}% payer, ${beneficiaryPct.toFixed(0)}% beneficiary`}
             className="w-full accent-primary h-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
           />
@@ -188,6 +308,37 @@ export function DisputeSlider({
             <span>0%</span>
             <span>50%</span>
             <span>100%</span>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <label
+            htmlFor={percentInputId}
+            className="text-xs font-semibold text-muted-foreground uppercase tracking-wider"
+          >
+            Payer percentage
+          </label>
+          <div className="relative w-28">
+            <input
+              id={percentInputId}
+              type="number"
+              min={PERCENT_MIN}
+              max={PERCENT_MAX}
+              step="0.01"
+              inputMode="decimal"
+              defaultValue={bpsToPercentInput(safePayerBps)}
+              ref={percentInputRef}
+              onChange={handlePercentChange}
+              onBlur={handlePercentBlur}
+              onKeyDown={handleKeyDown}
+              aria-label="Payer percentage"
+              className="w-full h-9 rounded-xl border border-border bg-input pl-3 pr-7 text-right font-mono text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+            />
+            <span
+              className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-xs text-muted-foreground"
+              aria-hidden="true"
+            >
+              %
+            </span>
           </div>
         </div>
         <p className="text-xs text-muted-foreground">
