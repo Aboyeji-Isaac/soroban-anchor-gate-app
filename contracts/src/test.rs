@@ -4248,6 +4248,7 @@ fn test_kyc_attestation_end_to_end() {
     env.mock_all_auths();
     let (client, _, admin, treasury, payer, _, _, _, _) = setup_test_env(&env, 1_000);
     client.init(&admin, &treasury, &0);
+    env.ledger().with_mut(|l| l.timestamp = 1_700_000_100);
 
     // Fixed Ed25519 test vector over profile_hash [1; 32] || attested_at (LE).
     let oracle_pubkey_bytes = BytesN::from_array(

@@ -127,7 +127,7 @@ pub struct SettlementProposal {
 }
 
 #[contracttype]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum DataKey {
     Admin,
     Treasury,
