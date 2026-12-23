@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 )
 
 // EscrowUpdate represents a real-time state transition event sent to frontend clients.
@@ -20,13 +22,16 @@ type EscrowUpdate struct {
 	Status         string    `json:"status"`
 	PayoutAmount   string    `json:"payout_amount,omitempty"`
 	ProfileHashHex string    `json:"profile_hash_hex,omitempty"`
+	Payer          string    `json:"payer,omitempty"`
 	Timestamp      time.Time `json:"timestamp"`
 }
 
 // ClientMessage represents an incoming message from a connected frontend WebSocket client.
 type ClientMessage struct {
-	Action  string `json:"action"`            // e.g. "subscribe", "unsubscribe"
-	Channel string `json:"channel,omitempty"` // e.g. "subscribe:escrow:123"
+	Action   string `json:"action"`              // e.g. "subscribe", "unsubscribe"
+	Channel  string `json:"channel,omitempty"`   // e.g. "subscribe:escrow:123"
+	EscrowID string `json:"escrow_id,omitempty"` // per-escrow topic filter
+	Payer    string `json:"payer,omitempty"`     // per-payer address topic filter
 }
 
 // BroadcastMessage encapsulates a channel and payload to be distributed to subscribers.
@@ -47,6 +52,7 @@ type Hub struct {
 	mu       sync.RWMutex
 	upgrader websocket.Upgrader
 	logger   *slog.Logger
+	metrics  *telemetry.Metrics
 }
 
 // NewHub creates a new WebSocket Hub instance.
@@ -72,6 +78,28 @@ func NewHub(logger *slog.Logger) *Hub {
 	}
 }
 
+// SetMetrics attaches Prometheus metrics reporting to the hub. It is safe to
+// call while Run is executing.
+func (h *Hub) SetMetrics(m *telemetry.Metrics) {
+	h.mu.Lock()
+	h.metrics = m
+	h.mu.Unlock()
+}
+
+// reportClientCount publishes the current connected-client total to the
+// ws_connected_clients gauge.
+//
+// The gauge is set from len(h.clients) rather than incremented and decremented,
+// so it can never drift out of step with the hub's own view: a missed decrement
+// on a dropped or double-unregistered client would otherwise leave the gauge
+// permanently overstated. Callers must hold h.mu.
+func (h *Hub) reportClientCount() {
+	if h.metrics == nil {
+		return
+	}
+	h.metrics.SetWSConnectedClients(len(h.clients))
+}
+
 // Run executes the hub event processing loop until the context is canceled.
 func (h *Hub) Run(ctx context.Context) {
 	for {
@@ -84,12 +112,14 @@ func (h *Hub) Run(ctx context.Context) {
 				delete(h.clients, client)
 			}
 			h.subscriptions = make(map[string]map[*Client]bool)
+			h.reportClientCount()
 			h.mu.Unlock()
 			return
 
 		case client := <-h.register:
 			h.mu.Lock()
 			h.clients[client] = true
+			h.reportClientCount()
 			h.mu.Unlock()
 			h.logger.Debug("WebSocket client connected", "remote_addr", client.conn.RemoteAddr().String())
 
@@ -105,6 +135,12 @@ func (h *Hub) Run(ctx context.Context) {
 						delete(h.subscriptions, channel)
 					}
 				}
+				client.mu.Lock()
+				client.channels = make(map[string]bool)
+				client.escrowTopics = make(map[string]bool)
+				client.payerTopics = make(map[string]bool)
+				client.mu.Unlock()
+				h.reportClientCount()
 			}
 			h.mu.Unlock()
 			h.logger.Debug("WebSocket client disconnected and cleaned up", "remote_addr", client.conn.RemoteAddr().String())
@@ -189,13 +225,115 @@ func (h *Hub) Broadcast(channel string, payload interface{}) error {
 	return nil
 }
 
-// BroadcastEscrowUpdate notifies frontend clients subscribed to `subscribe:escrow:<id>`.
+// escrowChannel returns the topic channel for an escrow_id filter.
+func escrowChannel(escrowID string) string {
+	return "subscribe:escrow:" + escrowID
+}
+
+// payerChannel returns the topic channel for a payer address filter.
+func payerChannel(payer string) string {
+	return "subscribe:payer:" + payer
+}
+
+// SubscribeEscrow subscribes a client to a specific escrow_id topic.
+func (h *Hub) SubscribeEscrow(client *Client, escrowID string) {
+	escrowID = sanitizeSubscriptionValue(escrowID)
+	if client == nil || escrowID == "" {
+		return
+	}
+	h.Subscribe(client, escrowChannel(escrowID))
+	client.mu.Lock()
+	client.escrowTopics[escrowID] = true
+	client.mu.Unlock()
+}
+
+// UnsubscribeEscrow removes a client from a specific escrow_id topic.
+func (h *Hub) UnsubscribeEscrow(client *Client, escrowID string) {
+	escrowID = sanitizeSubscriptionValue(escrowID)
+	if client == nil || escrowID == "" {
+		return
+	}
+	h.Unsubscribe(client, escrowChannel(escrowID))
+	client.mu.Lock()
+	delete(client.escrowTopics, escrowID)
+	client.mu.Unlock()
+}
+
+// SubscribePayer subscribes a client to a specific payer address topic.
+func (h *Hub) SubscribePayer(client *Client, payer string) {
+	payer = sanitizeSubscriptionValue(payer)
+	if client == nil || payer == "" {
+		return
+	}
+	h.Subscribe(client, payerChannel(payer))
+	client.mu.Lock()
+	client.payerTopics[payer] = true
+	client.mu.Unlock()
+}
+
+// UnsubscribePayer removes a client from a specific payer address topic.
+func (h *Hub) UnsubscribePayer(client *Client, payer string) {
+	payer = sanitizeSubscriptionValue(payer)
+	if client == nil || payer == "" {
+		return
+	}
+	h.Unsubscribe(client, payerChannel(payer))
+	client.mu.Lock()
+	delete(client.payerTopics, payer)
+	client.mu.Unlock()
+}
+
+// EscrowSubscriberCount returns the number of clients subscribed to an escrow topic.
+func (h *Hub) EscrowSubscriberCount(escrowID string) int {
+	escrowID = sanitizeSubscriptionValue(escrowID)
+	if escrowID == "" {
+		return 0
+	}
+	return h.SubscriberCount(escrowChannel(escrowID))
+}
+
+// PayerSubscriberCount returns the number of clients subscribed to a payer topic.
+func (h *Hub) PayerSubscriberCount(payer string) int {
+	payer = sanitizeSubscriptionValue(payer)
+	if payer == "" {
+		return 0
+	}
+	return h.SubscriberCount(payerChannel(payer))
+}
+
+// HasEscrowTopic reports whether the client is subscribed to the escrow_id topic.
+func (c *Client) HasEscrowTopic(escrowID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.escrowTopics[escrowID]
+}
+
+// HasPayerTopic reports whether the client is subscribed to the payer topic.
+func (c *Client) HasPayerTopic(payer string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.payerTopics[payer]
+}
+
+// BroadcastEscrowUpdate notifies frontend clients subscribed to the escrow topic
+// and, when a payer address is present, clients subscribed to that payer topic.
 func (h *Hub) BroadcastEscrowUpdate(escrowID string, update EscrowUpdate) error {
 	if update.Timestamp.IsZero() {
 		update.Timestamp = time.Now()
 	}
-	channel := fmt.Sprintf("subscribe:escrow:%s", escrowID)
-	return h.Broadcast(channel, update)
+	escrowID = sanitizeSubscriptionValue(escrowID)
+	if escrowID == "" {
+		return fmt.Errorf("invalid escrow ID for broadcast")
+	}
+	if err := h.Broadcast(escrowChannel(escrowID), update); err != nil {
+		return err
+	}
+	if payer := sanitizeSubscriptionValue(update.Payer); payer != "" {
+		if err := h.Broadcast(payerChannel(payer), update); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ActiveClientCount returns the number of currently connected WebSocket clients.
@@ -225,10 +363,12 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &Client{
-		hub:      h,
-		conn:     conn,
-		send:     make(chan []byte, 64),
-		channels: make(map[string]bool),
+		hub:          h,
+		conn:         conn,
+		send:         make(chan []byte, 64),
+		channels:     make(map[string]bool),
+		escrowTopics: make(map[string]bool),
+		payerTopics:  make(map[string]bool),
 	}
 
 	h.register <- client

@@ -95,6 +95,15 @@ Client layers translate these codes into structured errors and plain-language re
 | `37` | `StakeCooldownNotMet` | The anchor attempted to withdraw unstaked collateral before the mandatory 14-day cooldown period elapsed. | Wait until the 14-day unbonding cooldown timestamp has passed before finalizing the collateral withdrawal. |
 | `38` | `NoStakeFound` | No active collateral stake record exists for the specified anchor address. | Register and stake collateral for the anchor account before attempting stake queries, settlements requiring stake, or withdrawals. |
 
+### Emergency Pause & Minimum Amount Floor (39-42)
+
+| Code | Variant | Cause | Client / User-Facing Remediation |
+|---:|---|---|---|
+| `39` | `ContractPaused` | New escrow creation was attempted while the emergency circuit breaker (`pause_contract`, Issue 46) is engaged and unexpired. Refunds and releases are unaffected. | Wait for the pause to auto-expire (maximum 72 hours; query `get_emergency_pause_state` / `is_paused`) or ask an admin to lift it via `unpause_contract`, then retry creation. |
+| `40` | `InvalidPauseDuration` | `pause_contract` was called with a zero duration or one longer than the 72-hour maximum (`MAX_PAUSE_DURATION_SECONDS`). | Supply a duration in `1..=259200` seconds; re-pause if remediation needs longer than one window. |
+| `41` | `BelowMinimumAmount` | The escrow amount is below the per-token minimum floor configured via `set_min_token_amount` (Issue 266). | Increase the amount to at least the floor returned by `get_min_token_amount(token)`, or ask an admin to lower the floor. |
+| `42` | `InvalidMinAmount` | `set_min_token_amount` was called with a negative minimum amount. | Supply a non-negative floor in the token's smallest unit; `0` disables the floor. |
+
 ---
 
 ## Client Decoding Example

@@ -1,9 +1,23 @@
 "use client";
 
 import React, { useReducer, useCallback } from "react";
-import { StrKey } from "@stellar/stellar-sdk";
+import { StrKey, rpc, Transaction } from "@stellar/stellar-sdk";
+import { signTransaction } from "@stellar/freighter-api";
 import { getAppConfig } from "@/lib/config";
-import { buildResolveDisputeContractCall } from "@/lib/transaction";
+import {
+  buildInitialTransaction,
+  buildResolveDisputeContractCall,
+  getStellarExpertTxUrl,
+  pollTransactionConfirmation,
+  simulateAndPrepareTransaction,
+  submitSignedTransaction,
+} from "@/lib/transaction";
+import {
+  SimulationModal,
+  explainSimulationError,
+  summarizeSimulation,
+  type SimulationModalState,
+} from "@/components/SimulationModal";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader, CardDescription, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -19,13 +33,26 @@ import {
   type DisputeState,
 } from "@/components/DisputeSlider";
 import { EvidenceUpload, toDisputeEvidence } from "@/components/EvidenceUpload";
-import { Scale, CheckCircle2, AlertTriangle, RefreshCw, FileText, Link } from "lucide-react";
+import { Scale, CheckCircle2, AlertTriangle, RefreshCw, FileText, Link, ExternalLink } from "lucide-react";
 
 export default function DisputesPage() {
   const config = getAppConfig();
   const [arbiterAddress, setArbiterAddress] = React.useState("");
   const [state, dispatch] = useReducer(disputeReducer, initialDisputeState());
   const [formError, setFormError] = React.useState<string | null>(null);
+  const [preflight, setPreflight] = React.useState<{
+    state: SimulationModalState;
+    actionLabel: string;
+  } | null>(null);
+  const preflightDecision = React.useRef<((approved: boolean) => void) | null>(null);
+
+  const resolvePreflight = useCallback((approved: boolean) => {
+    preflightDecision.current?.(approved);
+    preflightDecision.current = null;
+    setPreflight(null);
+  }, []);
+  const handlePreflightConfirm = useCallback(() => resolvePreflight(true), [resolvePreflight]);
+  const handlePreflightCancel = useCallback(() => resolvePreflight(false), [resolvePreflight]);
 
   const { payerPct, beneficiaryPct } = computeSplit(state.payerBps);
   const splitValid = validateSplit(state.payerBps, state.beneficiaryBps).valid;
@@ -59,6 +86,12 @@ export default function DisputesPage() {
 
       dispatch({ type: "submitRequest" });
 
+      const actionLabel = `dispute resolution for escrow #${state.escrowId}`;
+      const awaitPreflightDecision = () =>
+        new Promise<boolean>((resolve) => {
+          preflightDecision.current = resolve;
+        });
+
       try {
         // Generate the resolve_dispute transaction operation for the arbiter.
         const operation = buildResolveDisputeContractCall(
@@ -73,23 +106,81 @@ export default function DisputesPage() {
           throw new Error("Failed to generate resolve_dispute operation");
         }
 
-        // Client-side signing/submission flow. When a Freighter wallet is
-        // connected this would sign and submit the envelope; here we advance
-        // the arbiter dashboard through the signing/submission states and
-        // record a transaction hash on success.
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        const server = new rpc.Server(config.rpcUrl);
+        const initialTx = await buildInitialTransaction(
+          server,
+          arbiterAddress,
+          operation,
+          config.networkPassphrase
+        );
 
-        dispatch({ type: "submitSuccess", txHash: `resolve_dispute_${state.escrowId}` });
+        // Simulate on Soroban RPC and show the pre-flight modal before Freighter signs.
+        setPreflight({ state: { phase: "simulating" }, actionLabel });
+        let preparedTx: Transaction;
+        try {
+          const simulationResult = await simulateAndPrepareTransaction(server, initialTx);
+          preparedTx = simulationResult.preparedTx;
+          setPreflight({
+            state: {
+              phase: "ready",
+              summary: summarizeSimulation(simulationResult.simulation, initialTx.fee),
+            },
+            actionLabel,
+          });
+        } catch (simErr: unknown) {
+          const error = explainSimulationError(simErr instanceof Error ? simErr.message : String(simErr));
+          setPreflight({ state: { phase: "reverted", error }, actionLabel });
+          const msg = `Simulation reverted: ${error.title}. ${error.explanation}`;
+          setFormError(msg);
+          dispatch({ type: "submitFailure", error: msg });
+          await awaitPreflightDecision();
+          return;
+        }
+
+        const approved = await awaitPreflightDecision();
+        if (!approved) {
+          dispatch({ type: "reset" });
+          return;
+        }
+
+        const signed = await signTransaction(preparedTx.toXDR(), {
+          address: arbiterAddress,
+          networkPassphrase: config.networkPassphrase,
+        });
+
+        let signedTxXdr = "";
+        if (typeof signed === "string") {
+          signedTxXdr = signed;
+        } else if (signed && typeof signed === "object" && "signedTxXdr" in signed) {
+          signedTxXdr = (signed as { signedTxXdr?: string }).signedTxXdr || "";
+        }
+        if (!signedTxXdr) {
+          throw new Error("Freighter did not return a signed transaction envelope");
+        }
+
+        const txHash = await submitSignedTransaction(
+          server,
+          signedTxXdr,
+          config.networkPassphrase
+        );
+        const confirmation = await pollTransactionConfirmation(server, txHash);
+
+        dispatch({ type: "submitSuccess", txHash: confirmation.hash });
       } catch (err: unknown) {
+        preflightDecision.current = null;
+        setPreflight(null);
         const msg = err instanceof Error ? err.message : String(err);
         setFormError(msg);
         dispatch({ type: "submitFailure", error: msg });
       }
     },
-    [arbiterAddress, splitValid, state.escrowId, state.payerBps, state.beneficiaryBps, config.contractId]
+    [arbiterAddress, splitValid, state.escrowId, state.payerBps, state.beneficiaryBps, config.contractId, config.rpcUrl, config.networkPassphrase]
   );
 
   const handleReset = useCallback(() => {
+    preflightDecision.current?.(false);
+    preflightDecision.current = null;
+    setPreflight(null);
     dispatch({ type: "reset" });
     setFormError(null);
   }, []);
@@ -250,7 +341,17 @@ export default function DisputesPage() {
               >
                 {state.status}
                 {state.status === "success" && state.txHash && (
-                  <span className="ml-2 text-[10px] text-primary font-mono">{state.txHash}</span>
+                  <a
+                    href={getStellarExpertTxUrl(config.networkPassphrase, state.txHash)}
+                    target="_blank"
+                    rel="noreferrer"
+                    title={state.txHash}
+                    data-testid="dispute-tx-link"
+                    className="ml-2 inline-flex items-center gap-1 text-[10px] text-primary font-mono underline hover:opacity-80"
+                  >
+                    {state.txHash.slice(0, 12)}…{state.txHash.slice(-8)}
+                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  </a>
                 )}
               </span>
               {state.status === "success" && (
@@ -266,6 +367,13 @@ export default function DisputesPage() {
           </CardContent>
         </Card>
       </main>
+      <SimulationModal
+        open={preflight !== null}
+        state={preflight?.state ?? { phase: "simulating" }}
+        actionLabel={preflight?.actionLabel ?? "dispute resolution"}
+        onConfirm={handlePreflightConfirm}
+        onCancel={handlePreflightCancel}
+      />
     </div>
   );
 }

@@ -25,7 +25,7 @@ export const DEFAULT_TOKEN_DECIMALS = 7;
  * The limit keeps exponentiation bounded while remaining far above the
  * precision used by Stellar assets or common anchored fiat currencies.
  */
-export const MAX_TOKEN_DECIMALS = 255;
+export const MAX_TOKEN_DECIMALS = 18;
 
 /**
  * Maximum absolute decimal exponent accepted when parsing scientific notation.

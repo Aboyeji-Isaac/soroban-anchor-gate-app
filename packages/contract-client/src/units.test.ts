@@ -25,7 +25,7 @@ describe("toStroops", () => {
     assert.strictEqual(toStroops("10.0", 0), 10n);
     assert.throws(() => toStroops("10.5", 0), /sub-stroop/);
     assert.strictEqual(toStroops("1.234567890123456789", 18), 1_234_567_890_123_456_789n);
-    assert.strictEqual(toStroops("1", MAX_TOKEN_DECIMALS), 10n ** 255n);
+    assert.strictEqual(toStroops("1", MAX_TOKEN_DECIMALS), 10n ** 18n);
   });
 
   test("parses scientific notation emitted by JavaScript numbers", () => {
@@ -92,7 +92,7 @@ describe("fromStroops", () => {
     assert.strictEqual(fromStroops(1_050n, 2), "10.5");
     assert.strictEqual(fromStroops(42n, 0), "42");
     assert.strictEqual(fromStroops(1n, 18), "0.000000000000000001");
-    assert.strictEqual(fromStroops(10n ** 255n, MAX_TOKEN_DECIMALS), "1");
+    assert.strictEqual(fromStroops(10n ** 18n, MAX_TOKEN_DECIMALS), "1");
   });
 
   test("round-trips extreme values exactly", () => {

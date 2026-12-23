@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -38,6 +39,9 @@ type IdempotencyStore interface {
 	SetCursor(ledger uint32) error
 	Count() int
 	ListAll() []EventRecord
+	ListByStatus(status ProcessingState, limit, offset uint32) ([]EventRecord, uint32)
+	ListByToken(token string, limit, offset uint32) ([]EventRecord, uint32)
+	ListByPayer(payer string, limit, offset uint32) ([]EventRecord, uint32)
 	Close() error
 }
 
@@ -163,6 +167,82 @@ func (s *MemoryStore) ListAll() []EventRecord {
 		list = append(list, r)
 	}
 	return list
+}
+
+func (s *MemoryStore) ListByStatus(status ProcessingState, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var filtered []EventRecord
+	for _, r := range s.records {
+		if r.State == status {
+			filtered = append(filtered, r)
+		}
+	}
+	// Apply pagination
+	total := uint32(len(filtered))
+	if offset > total {
+		offset = total
+	}
+	if limit == 0 || limit > total-offset {
+		limit = total - offset
+	}
+	result := make([]EventRecord, 0, limit)
+	for i := offset; i < offset+limit && i < total; i++ {
+		result = append(result, filtered[i])
+	}
+	return result, total
+}
+
+func (s *MemoryStore) ListByToken(token string, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	// Filter by checking if the token matches the event error or event ID pattern
+	var filtered []EventRecord
+	for _, r := range s.records {
+		// Check if token matches the error field or is a substring of event ID
+		if r.Error == token || strings.Contains(r.EventID, token) {
+			filtered = append(filtered, r)
+		}
+	}
+	// Apply pagination
+	total := uint32(len(filtered))
+	if offset > total {
+		offset = total
+	}
+	if limit == 0 || limit > total-offset {
+		limit = total - offset
+	}
+	result := make([]EventRecord, 0, limit)
+	for i := offset; i < offset+limit && i < total; i++ {
+		result = append(result, filtered[i])
+	}
+	return result, total
+}
+
+func (s *MemoryStore) ListByPayer(payer string, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	// Filter by checking if the payer matches the event ID or error field
+	var filtered []EventRecord
+	for _, r := range s.records {
+		// Check if payer matches event ID or error field
+		if r.EventID == payer || r.Error == payer {
+			filtered = append(filtered, r)
+		}
+	}
+	// Apply pagination
+	total := uint32(len(filtered))
+	if offset > total {
+		offset = total
+	}
+	if limit == 0 || limit > total-offset {
+		limit = total - offset
+	}
+	result := make([]EventRecord, 0, limit)
+	for i := offset; i < offset+limit && i < total; i++ {
+		result = append(result, filtered[i])
+	}
+	return result, total
 }
 
 func (s *MemoryStore) Close() error {
@@ -360,4 +440,100 @@ func (s *DurableFileStore) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.saveLocked()
+}
+
+// ListByStatus lists events filtered by state with pagination.
+func (s *DurableFileStore) ListByStatus(status ProcessingState, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if data, err := os.ReadFile(s.filePath); err == nil && len(data) > 0 {
+		var state persistedState
+		if err := json.Unmarshal(data, &state); err == nil {
+			var filtered []EventRecord
+			for _, r := range state.Records {
+				if r.State == status {
+					filtered = append(filtered, r)
+				}
+			}
+			total := uint32(len(filtered))
+			if offset > total {
+				offset = total
+			}
+			if limit == 0 || limit > total-offset {
+				limit = total - offset
+			}
+			result := make([]EventRecord, 0, limit)
+			for i := offset; i < offset+limit && i < total; i++ {
+				result = append(result, filtered[i])
+			}
+			return result, total
+		}
+	}
+
+	return nil, 0
+}
+
+// ListByToken lists events filtered by token with pagination.
+func (s *DurableFileStore) ListByToken(token string, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if data, err := os.ReadFile(s.filePath); err == nil && len(data) > 0 {
+		var state persistedState
+		if err := json.Unmarshal(data, &state); err == nil {
+			var filtered []EventRecord
+			for _, r := range state.Records {
+				if r.Error == token || strings.Contains(r.EventID, token) {
+					filtered = append(filtered, r)
+				}
+			}
+			total := uint32(len(filtered))
+			if offset > total {
+				offset = total
+			}
+			if limit == 0 || limit > total-offset {
+				limit = total - offset
+			}
+			result := make([]EventRecord, 0, limit)
+			for i := offset; i < offset+limit && i < total; i++ {
+				result = append(result, filtered[i])
+			}
+			return result, total
+		}
+	}
+
+	return nil, 0
+}
+
+// ListByPayer lists events filtered by payer with pagination.
+func (s *DurableFileStore) ListByPayer(payer string, limit, offset uint32) ([]EventRecord, uint32) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if data, err := os.ReadFile(s.filePath); err == nil && len(data) > 0 {
+		var state persistedState
+		if err := json.Unmarshal(data, &state); err == nil {
+			var filtered []EventRecord
+			for _, r := range state.Records {
+				if r.EventID == payer || r.Error == payer {
+					filtered = append(filtered, r)
+				}
+			}
+			total := uint32(len(filtered))
+			if offset > total {
+				offset = total
+			}
+			if limit == 0 || limit > total-offset {
+				limit = total - offset
+			}
+			result := make([]EventRecord, 0, limit)
+			for i := offset; i < offset+limit && i < total; i++ {
+				result = append(result, filtered[i])
+			}
+			return result, total
+		}
+	}
+
+	return nil, 0
 }
