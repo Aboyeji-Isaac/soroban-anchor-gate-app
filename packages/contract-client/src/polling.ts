@@ -59,7 +59,9 @@ export interface PollTransactionOptions {
   /** Injectable clock, in milliseconds, used to enforce the deadline. */
   now?: () => number;
   /** Injectable sleep function used between polls. */
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Abort signal that cancels polling and clears any pending backoff timer. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -82,9 +84,66 @@ export interface TransactionReceipt {
   response: TransactionRpcResponse;
 }
 
-/** Default sleep implementation based on `setTimeout`. */
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Builds an `AbortError` for cancelled transaction polling. */
+function abortError(): Error {
+  const error = new Error("Transaction status polling was aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+/** Throws an `AbortError` when the supplied signal is already aborted. */
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw abortError();
+  }
+}
+
+/** Default sleep implementation based on `setTimeout`, cancellable by signal. */
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(abortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Waits for `sleep`, rejecting immediately when `signal` aborts. */
+function sleepWithAbort(
+  ms: number,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (!signal) {
+    return sleep(ms);
+  }
+  if (signal.aborted) {
+    return Promise.reject(abortError());
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    sleep(ms, signal).then(
+      () => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      }
+    );
+  });
 }
 
 /**
@@ -139,6 +198,7 @@ export async function pollTransactionStatus(
   const maxDelayMs = options.maxDelayMs ?? DEFAULT_POLL_MAX_DELAY_MS;
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? defaultSleep;
+  const signal = options.signal;
 
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error("timeoutMs must be a positive number");
@@ -150,12 +210,15 @@ export async function pollTransactionStatus(
     throw new Error("maxDelayMs must be at least initialDelayMs");
   }
 
+  throwIfAborted(signal);
+
   const started = now();
   let delay = initialDelayMs;
   let attempts = 0;
   let lastStatus = "PENDING";
 
   for (;;) {
+    throwIfAborted(signal);
     const elapsed = now() - started;
     if (elapsed >= timeoutMs) {
       throw new Error(
@@ -165,6 +228,7 @@ export async function pollTransactionStatus(
     }
 
     const response = (await server.getTransaction(txHash)) as TransactionRpcResponse;
+    throwIfAborted(signal);
     attempts++;
     lastStatus = normalizeStatus(response.status);
 
@@ -195,7 +259,8 @@ export async function pollTransactionStatus(
       continue;
     }
 
-    await sleep(Math.min(delay, remaining));
+    await sleepWithAbort(Math.min(delay, remaining), sleep, signal);
+    throwIfAborted(signal);
     delay = Math.min(delay * 2, maxDelayMs);
   }
 }

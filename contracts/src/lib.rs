@@ -2848,6 +2848,9 @@ impl EscrowGate {
             PERSISTENT_EXTEND_TTL_AMOUNT,
         )?;
         env.storage()
+            .persistent()
+            .remove(&DataKey::SettlementProposal(escrow_id));
+        env.storage()
             .instance()
             .extend_ttl(INSTANCE_EXTEND_TTL_THRESHOLD, INSTANCE_EXTEND_TTL_AMOUNT);
 
