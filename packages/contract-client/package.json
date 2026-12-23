@@ -4,13 +4,13 @@
   "engines": {
     "node": ">=20.0.0"
   },
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "./dist/index.cjs",
+  "types": "./dist/index.d.ts",
   "scripts": {
-    "build": "node node_modules/typescript/lib/tsc.js",
+    "build": "tsup",
     "typecheck": "node node_modules/typescript/lib/tsc.js --noEmit",
     "lint": "npm run typecheck",
-    "test": "node node_modules/typescript/lib/tsc.js && node --test dist/*.test.js",
+    "test": "npm run build && node -e \"require('node:fs').rmSync('dist-test',{recursive:true,force:true})\" && node node_modules/typescript/lib/tsc.js -p tsconfig.test.json && node --test dist-test/*.test.js && node scripts/check-dual-package.mjs",
     "test:integration": "node node_modules/typescript/lib/tsc.js && node --test dist/integration.test.js",
     "docs": "npm run docs:html && npm run docs:markdown",
     "docs:html": "node node_modules/typedoc/bin/typedoc --options typedoc.json",
@@ -22,9 +22,19 @@
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
+    "tsup": "^8.5.1",
     "typedoc": "^0.28.20",
     "typedoc-plugin-markdown": "^4.14.1",
     "typescript": "^5.4.0"
   },
-  "sideEffects": false
+  "sideEffects": false,
+  "module": "./dist/index.mjs",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs",
+      "require": "./dist/index.cjs"
+    },
+    "./package.json": "./package.json"
+  }
 }

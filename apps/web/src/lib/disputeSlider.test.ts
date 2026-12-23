@@ -6,7 +6,15 @@ import {
   formatBps,
   disputeReducer,
   initialDisputeState,
+  clampBps,
+  clampPercent,
+  percentToBps,
+  bpsToPercentInput,
+  parsePercentInput,
+  stepPayerBps,
   MAX_BPS,
+  SLIDER_STEP,
+  PAGE_STEP,
   type DisputeState,
 } from "../components/DisputeSlider";
 
@@ -43,6 +51,52 @@ describe("DisputeSlider split math", () => {
     assert.strictEqual(formatBps(0), "0.00%");
     assert.strictEqual(formatBps(10000), "100.00%");
     assert.strictEqual(formatBps(3333), "33.33%");
+  });
+
+  test("clampBps and clampPercent clamp to valid ranges", () => {
+    assert.strictEqual(clampBps(-1), 0);
+    assert.strictEqual(clampBps(10001), MAX_BPS);
+    assert.strictEqual(clampBps(Number.NaN), 0);
+    assert.strictEqual(clampPercent(-10), 0);
+    assert.strictEqual(clampPercent(150), 100);
+    assert.strictEqual(clampPercent(33.33), 33.33);
+  });
+
+  test("parsePercentInput clamps typed percentages to 0..100", () => {
+    assert.strictEqual(parsePercentInput("50"), 50);
+    assert.strictEqual(parsePercentInput("150"), 100);
+    assert.strictEqual(parsePercentInput("-20"), 0);
+    assert.strictEqual(parsePercentInput(" 25.5 "), 25.5);
+    assert.strictEqual(parsePercentInput(""), null);
+    assert.strictEqual(parsePercentInput("abc"), null);
+    assert.strictEqual(percentToBps(100), MAX_BPS);
+    assert.strictEqual(percentToBps(-5), 0);
+    assert.strictEqual(bpsToPercentInput(6000), "60");
+    assert.strictEqual(bpsToPercentInput(5050), "50.5");
+  });
+
+  test("stepPayerBps handles arrow, page, home, and end keys", () => {
+    assert.strictEqual(stepPayerBps(5000, "ArrowLeft"), 5000 - SLIDER_STEP);
+    assert.strictEqual(stepPayerBps(5000, "ArrowRight"), 5000 + SLIDER_STEP);
+    assert.strictEqual(stepPayerBps(5000, "PageDown"), 5000 - PAGE_STEP);
+    assert.strictEqual(stepPayerBps(5000, "PageUp"), 5000 + PAGE_STEP);
+    assert.strictEqual(stepPayerBps(5000, "Home"), 0);
+    assert.strictEqual(stepPayerBps(5000, "End"), MAX_BPS);
+    assert.strictEqual(stepPayerBps(5000, "Enter"), null);
+  });
+
+  test("keyboard steps clamp and keep the split synchronized to 10,000 bps", () => {
+    for (const key of ["ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"]) {
+      const next = stepPayerBps(9500, key);
+      assert.notStrictEqual(next, null);
+      const split = computeSplit(next as number);
+      const nextBps = Math.round(split.payerPct * 100);
+      assert.ok(nextBps >= 0 && nextBps <= MAX_BPS);
+      assert.strictEqual(nextBps + Math.round(split.beneficiaryPct * 100), MAX_BPS);
+      assert.strictEqual(validateSplit(nextBps, MAX_BPS - nextBps).valid, true);
+    }
+    assert.strictEqual(stepPayerBps(0, "ArrowLeft"), 0);
+    assert.strictEqual(stepPayerBps(MAX_BPS, "ArrowRight"), MAX_BPS);
   });
 });
 

@@ -25,7 +25,6 @@ import {
   Scale,
   Coins,
   History,
-  Table,
   LayoutDashboard,
   PlusCircle,
 } from "lucide-react";
@@ -1108,6 +1107,10 @@ export default function HomePage() {
             </Card>
           </aside>
         </div>
+
+        <section aria-label="Escrow records" className="space-y-4">
+          <EscrowTable data={SAMPLE_ESCROWS} />
+        </section>
       </main>
 
       {/* Footer */}
