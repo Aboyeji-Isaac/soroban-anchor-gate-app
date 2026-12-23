@@ -133,8 +133,36 @@ func (w *OutboxWorker) run(ctx context.Context) {
 	}
 }
 
+// reportPendingDepth refreshes the outbox_pending_count gauge from the store.
+//
+// The query is skipped entirely when no metrics sink is attached, so an
+// uninstrumented relay pays nothing for instrumentation it does not use. A
+// counting failure is logged and swallowed: observability must never be able to
+// stall event delivery.
+func (w *OutboxWorker) reportPendingDepth(ctx context.Context) {
+	if w.metrics == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		// Shutting down: a cancelled count would only add noise to the logs.
+		return
+	}
+
+	count, err := w.store.CountPending(ctx)
+	if err != nil {
+		w.logger.Warn("Failed to count pending outbox events for metrics", "error", err)
+		return
+	}
+	w.metrics.SetOutboxPending(count)
+}
+
 // ProcessBatch acquires the advisory lock, fetches a batch of pending events, and processes them.
 func (w *OutboxWorker) ProcessBatch(ctx context.Context) (int, error) {
+	// 0. Refresh the backlog gauge before contending for the lock, so every
+	// replica reports the true queue depth whether or not it wins the lock
+	// this tick. Counting is a read-only query and safe to run unlocked.
+	w.reportPendingDepth(ctx)
+
 	// 1. Acquire advisory lock to prevent multiple worker replicas from colliding
 	locked, err := w.store.AcquireAdvisoryLock(ctx, w.config.AdvisoryLockID)
 	if err != nil {

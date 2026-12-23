@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -123,5 +124,126 @@ func TestMemoryOutboxStore_AdvisoryLock(t *testing.T) {
 	thirdAcquire, err := st.AcquireAdvisoryLock(ctx, lockID)
 	if err != nil || !thirdAcquire {
 		t.Fatalf("expected third lock acquisition to succeed, got %v", thirdAcquire)
+	}
+}
+
+func TestMemoryOutboxStore_CountPending(t *testing.T) {
+	st := NewMemoryOutboxStore()
+	ctx := context.Background()
+
+	count, err := st.CountPending(ctx)
+	if err != nil {
+		t.Fatalf("CountPending on an empty store: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 pending on an empty store, got %d", count)
+	}
+
+	events := []OutboxEvent{
+		{EventID: "evt-1", EventType: "disbursed", Payload: "{}"},
+		{EventID: "evt-2", EventType: "disbursed", Payload: "{}"},
+		{EventID: "evt-3", EventType: "disbursed", Payload: "{}"},
+	}
+	if err := st.InsertLedgerEventsAtomic(ctx, 500, events); err != nil {
+		t.Fatalf("InsertLedgerEventsAtomic: %v", err)
+	}
+
+	count, err = st.CountPending(ctx)
+	if err != nil {
+		t.Fatalf("CountPending: %v", err)
+	}
+	if count != 3 {
+		t.Fatalf("expected 3 pending events, got %d", count)
+	}
+
+	// A completed event leaves the backlog.
+	if err := st.MarkEventCompleted(ctx, "evt-1"); err != nil {
+		t.Fatalf("MarkEventCompleted: %v", err)
+	}
+	count, _ = st.CountPending(ctx)
+	if count != 2 {
+		t.Fatalf("expected 2 pending after one completion, got %d", count)
+	}
+
+	// A retryable failure stays in the backlog: the worker will pick it up again.
+	if err := st.MarkEventFailed(ctx, "evt-2", "downstream timeout"); err != nil {
+		t.Fatalf("MarkEventFailed: %v", err)
+	}
+	count, _ = st.CountPending(ctx)
+	if count != 2 {
+		t.Fatalf("expected a retryable failure to stay pending, got %d", count)
+	}
+}
+
+func TestMemoryOutboxStore_CountPendingExcludesRetryExhausted(t *testing.T) {
+	st := NewMemoryOutboxStore()
+	ctx := context.Background()
+
+	if err := st.InsertLedgerEventsAtomic(ctx, 501, []OutboxEvent{
+		{EventID: "evt-doomed", EventType: "disbursed", Payload: "{}", MaxRetries: 2},
+	}); err != nil {
+		t.Fatalf("InsertLedgerEventsAtomic: %v", err)
+	}
+
+	// Burn through every retry. Once no attempt remains, the event can never
+	// drain, so counting it as backlog would wedge the gauge above zero forever
+	// and keep a queue-depth alert firing on work nobody will ever do.
+	for i := 0; i < 2; i++ {
+		if err := st.MarkEventFailed(ctx, "evt-doomed", "permanent failure"); err != nil {
+			t.Fatalf("MarkEventFailed: %v", err)
+		}
+	}
+
+	count, err := st.CountPending(ctx)
+	if err != nil {
+		t.Fatalf("CountPending: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected retry-exhausted events to be excluded, got %d", count)
+	}
+
+	// CountPending must agree with what the worker would actually fetch.
+	batch, err := st.FetchPendingBatch(ctx, 10)
+	if err != nil {
+		t.Fatalf("FetchPendingBatch: %v", err)
+	}
+	if len(batch) != count {
+		t.Fatalf("CountPending (%d) disagrees with FetchPendingBatch (%d)", count, len(batch))
+	}
+}
+
+func TestMemoryOutboxStore_CountPendingIsNotCappedByBatchSize(t *testing.T) {
+	st := NewMemoryOutboxStore()
+	ctx := context.Background()
+
+	events := make([]OutboxEvent, 0, 25)
+	for i := 0; i < 25; i++ {
+		events = append(events, OutboxEvent{
+			EventID:   fmt.Sprintf("evt-bulk-%d", i),
+			EventType: "disbursed",
+			Payload:   "{}",
+		})
+	}
+	if err := st.InsertLedgerEventsAtomic(ctx, 502, events); err != nil {
+		t.Fatalf("InsertLedgerEventsAtomic: %v", err)
+	}
+
+	// The whole point of a dedicated count: FetchPendingBatch saturates at the
+	// batch size, so a gauge derived from it would silently flatline at 10 and
+	// hide a growing backlog.
+	batch, err := st.FetchPendingBatch(ctx, 10)
+	if err != nil {
+		t.Fatalf("FetchPendingBatch: %v", err)
+	}
+	if len(batch) != 10 {
+		t.Fatalf("expected the batch to saturate at 10, got %d", len(batch))
+	}
+
+	count, err := st.CountPending(ctx)
+	if err != nil {
+		t.Fatalf("CountPending: %v", err)
+	}
+	if count != 25 {
+		t.Fatalf("expected the full backlog of 25, got %d", count)
 	}
 }
