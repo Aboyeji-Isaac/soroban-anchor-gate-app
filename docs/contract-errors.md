@@ -1,6 +1,6 @@
 # Escrow Contract Error Reference (`EscrowError`)
 
-This document is the canonical reference for all 47 error variants defined in [`contracts/src/errors.rs`](../contracts/src/errors.rs) (`#[contracterror] #[repr(u32)] pub enum EscrowError`).
+This document is the canonical reference for all 50 error variants defined in [`contracts/src/errors.rs`](../contracts/src/errors.rs) (`#[contracterror] #[repr(u32)] pub enum EscrowError`).
 
 Soroban RPC surfaces contract reverts as numeric host error diagnostics in the form:
 
@@ -10,12 +10,12 @@ HostError: Error(Contract, #<code>)
 
 Client layers translate these codes into structured errors and plain-language remediation guidance:
 
-- **Web Frontend (`apps/web`)**: [`ESCROW_CONTRACT_ERRORS`](../apps/web/src/components/SimulationModal.tsx) and `explainSimulationError()` translate codes `#1` through `#47` during pre-flight simulation before Freighter prompts the user to sign.
+- **Web Frontend (`apps/web`)**: [`ESCROW_CONTRACT_ERRORS`](../apps/web/src/components/SimulationModal.tsx) and `explainSimulationError()` translate codes `#1` through `#50` during pre-flight simulation before Freighter prompts the user to sign.
 - **TypeScript SDK (`packages/contract-client`)**: [`ContractErrorCode` / `parseContractError()`](../packages/contract-client/src/errors.ts) maps numeric contract codes into typed `ContractError` subclasses carrying `code`, `errorName`, `message`, and `remediation`.
 
 ---
 
-## Error Code Reference (1-47)
+## Error Code Reference (1-50)
 
 ### Core Initialization, Authorization & Lifecycle (1-12)
 
@@ -95,14 +95,16 @@ Client layers translate these codes into structured errors and plain-language re
 | `37` | `StakeCooldownNotMet` | The anchor attempted to withdraw unstaked collateral before the mandatory 14-day cooldown period elapsed. | Wait until the 14-day unbonding cooldown timestamp has passed before finalizing the collateral withdrawal. |
 | `38` | `NoStakeFound` | No active collateral stake record exists for the specified anchor address. | Register and stake collateral for the anchor account before attempting stake queries, settlements requiring stake, or withdrawals. |
 
-### Emergency Pause & Minimum Amount Floor (39-42)
+### Emergency Pause & Minimum Amount Floor (48-50, plus mapped codes)
 
 | Code | Variant | Cause | Client / User-Facing Remediation |
 |---:|---|---|---|
-| `39` | `ContractPaused` | New escrow creation was attempted while the emergency circuit breaker (`pause_contract`, Issue 46) is engaged and unexpired. Refunds and releases are unaffected. | Wait for the pause to auto-expire (maximum 72 hours; query `get_emergency_pause_state` / `is_paused`) or ask an admin to lift it via `unpause_contract`, then retry creation. |
-| `40` | `InvalidPauseDuration` | `pause_contract` was called with a zero duration or one longer than the 72-hour maximum (`MAX_PAUSE_DURATION_SECONDS`). | Supply a duration in `1..=259200` seconds; re-pause if remediation needs longer than one window. |
-| `41` | `BelowMinimumAmount` | The escrow amount is below the per-token minimum floor configured via `set_min_token_amount` (Issue 266). | Increase the amount to at least the floor returned by `get_min_token_amount(token)`, or ask an admin to lower the floor. |
-| `42` | `InvalidMinAmount` | `set_min_token_amount` was called with a negative minimum amount. | Supply a non-negative floor in the token's smallest unit; `0` disables the floor. |
+| `48` | `ContractPaused` | New escrow creation was attempted while the emergency circuit breaker (`pause_contract`, Issue 46) is engaged and unexpired. Refunds and releases are unaffected. | Wait for the pause to auto-expire (maximum 72 hours; query `get_emergency_pause_state` / `is_paused`) or ask an admin to lift it via `unpause_contract`, then retry creation. |
+| `50` | `InvalidPauseDuration` | `pause_contract` was called with a zero duration or one longer than the 72-hour maximum (`MAX_PAUSE_DURATION_SECONDS`). | Supply a duration in `1..=259200` seconds; re-pause if remediation needs longer than one window. |
+| `49` | `BelowMinimumAmount` | The escrow amount is below the per-token minimum floor configured via `set_min_token_amount` (Issue 266). | Increase the amount to at least the floor returned by `get_min_token_amount(token)`, or ask an admin to lower the floor. |
+| `26` | `InvalidVolumeLimit` (also used for a negative minimum amount) | `set_min_token_amount` was called with a negative minimum amount. The Soroban spec caps error enums at 50 cases, so this reuses the existing invalid-limit code instead of a dedicated `InvalidMinAmount` variant. | Supply a non-negative floor in the token's smallest unit; `0` disables the floor. |
+
+Likewise, invalid lock-duration bounds reuse `InvalidExtension` (`46`), and pausing an already-paused stream or resuming a stream that is not paused reuses `InvalidStatus` (`5`), because no error-enum cases remain for dedicated variants.
 
 ---
 

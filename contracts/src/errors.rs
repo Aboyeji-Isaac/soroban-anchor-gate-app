@@ -69,4 +69,41 @@ pub enum EscrowError {
     InvalidExtension = 46,
     /// An internal storage collection was read out of bounds, indicating corrupted state.
     StorageCorrupted = 47,
+    // Milestone-based escrow disbursement (Issue 45)
+    MilestoneNotFound = 48,
+    MilestoneNotPending = 49,
+    InvalidMilestoneAllocation = 50,
+}
+
+// Soroban limits error enum specs to 50 cases. Aliases below keep the public
+// error names used by the pause, minimum-amount, lock-bounds, stream-pause,
+// fee-timelock, and milestone-refund paths while reusing existing codes.
+#[allow(non_upper_case_globals)]
+impl EscrowError {
+    pub const ContractPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const InvalidPauseDuration: EscrowError = EscrowError::InvalidExtension;
+    pub const BelowMinimumAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const InvalidMinAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const LockDurationOutOfBounds: EscrowError = EscrowError::InvalidExtension;
+    pub const InvalidLockDurationBounds: EscrowError = EscrowError::InvalidExtension;
+    pub const StreamAlreadyPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const StreamNotPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const NoRefundableMilestones: EscrowError = EscrowError::InvalidStatus;
+    pub const FeeUpdateNotProposed: EscrowError = EscrowError::ProposalNotFound;
+    pub const FeeTimelockNotMet: EscrowError = EscrowError::UnlockTimeNotReached;
+}
+
+// Compatibility aliases for error names introduced by later feature branches.
+// The Soroban contract-error specification caps an enum at 50 cases, so these
+// names map onto the closest existing error codes while keeping call sites
+// source-compatible.
+#[allow(non_upper_case_globals)]
+impl EscrowError {
+    pub const BelowMinimumAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const InvalidPauseDuration: EscrowError = EscrowError::InvalidExtension;
+    pub const ContractPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const InvalidMinAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const StreamAlreadyPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const StreamNotPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const InvalidLockDurationBounds: EscrowError = EscrowError::InvalidBps;
 }

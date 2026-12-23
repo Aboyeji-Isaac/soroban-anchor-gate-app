@@ -109,7 +109,7 @@ Stream state is `EscrowStream { payer, beneficiary, token, rate_per_second, last
 | `set_min_token_amount` | `caller: Address`, `token: Address`, `min_amount: i128` (≥ 0; 0 disables) | Admin (multi-admin) | `Result<(), EscrowError>` | — | Set per-token dust floor (#266) under `DataKey::MinTokenAmount(token)` |
 | `get_min_token_amount` | `token: Address` | None | `i128` (0 = no floor) | — | Current floor for a token |
 
-Creation paths revert `ContractPaused` (#39) while paused and `BelowMinimumAmount` (#41) below the floor; invalid pause durations revert `InvalidPauseDuration` (#40) and negative floors `InvalidMinAmount` (#42).
+Creation paths revert `ContractPaused` (#48) while paused and `BelowMinimumAmount` (#49) below the floor; invalid pause durations revert `InvalidPauseDuration` (#50) and negative floors `InvalidVolumeLimit` (#26).
 
 ## 9. Admin, Governance & Configuration
 
