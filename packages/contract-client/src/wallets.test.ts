@@ -18,9 +18,12 @@ import { readErrorMessage } from "./wallets/types";
 import type {
   AlbedoProvider,
   FreighterApi,
+  FreighterSignParams,
+  WalletAdapter,
   WalletErrorCode,
   WalletSignOptions,
   XBullSdk,
+  XBullSignParams,
 } from "./wallets";
 
 const contractId =
@@ -191,6 +194,15 @@ describe("MockWalletAdapter", () => {
     await wallet.disconnect?.();
     await expectWalletError(() => wallet.getAddress(), "not_connected");
   });
+
+  test("reports the configured network passphrase on connect", async () => {
+    const wallet = new MockWalletAdapter({
+      networkPassphrase: TESTNET_PASSPHRASE,
+    });
+    const connection = await wallet.connect();
+    assert.equal(connection.address, wallet.address);
+    assert.equal(connection.networkPassphrase, TESTNET_PASSPHRASE);
+  });
 });
 
 function freighterApi(overrides: Partial<FreighterApi> = {}): FreighterApi {
@@ -294,6 +306,89 @@ describe("FreighterAdapter", () => {
       "invalid_request"
     );
   });
+
+  test("reports configured network metadata when getNetwork is absent", async () => {
+    const address = Keypair.random().publicKey();
+    const api: FreighterApi = {
+      requestAccess: async () => ({ address }),
+      getAddress: async () => ({ address }),
+      signTransaction: async (xdr: string) => ({ signedTxXdr: xdr }),
+    };
+    const wallet = new FreighterAdapter({
+      api,
+      network: "TESTNET",
+      networkPassphrase: TESTNET_PASSPHRASE,
+    });
+
+    const connection = await wallet.connect();
+    assert.equal(connection.address, address);
+    assert.equal(connection.network, "TESTNET");
+    assert.equal(connection.networkPassphrase, TESTNET_PASSPHRASE);
+  });
+
+  test("forwards network, address, and submit options to Freighter", async () => {
+    const address = Keypair.random().publicKey();
+    let seenParams: FreighterSignParams | undefined;
+    const api = freighterApi({
+      requestAccess: async () => ({ address }),
+      getAddress: async () => ({ address }),
+      signTransaction: async (xdr: string, params) => {
+        seenParams = params;
+        return { signedTxXdr: xdr };
+      },
+    });
+    const wallet = new FreighterAdapter({
+      api,
+      network: "TESTNET",
+      networkPassphrase: TESTNET_PASSPHRASE,
+    });
+    await wallet.connect();
+    await wallet.signTransaction(
+      unsignedXDR(address),
+      signOptions({ address, submit: true })
+    );
+
+    assert.equal(seenParams?.networkPassphrase, TESTNET_PASSPHRASE);
+    assert.equal(seenParams?.address, address);
+    assert.equal(seenParams?.network, "TESTNET");
+    assert.equal(seenParams?.submit, true);
+  });
+
+  test("reports a missing signTransaction capability as not_installed", async () => {
+    const address = Keypair.random().publicKey();
+    const api: FreighterApi = { getAddress: async () => ({ address }) };
+    const wallet = new FreighterAdapter({ api });
+
+    assert.equal(await wallet.isAvailable(), true);
+    await expectWalletError(
+      () => wallet.signTransaction(unsignedXDR(address), signOptions()),
+      "not_installed"
+    );
+  });
+
+  test("normalizes thrown user rejections for access and signing", async () => {
+    const accessWallet = new FreighterAdapter({
+      api: freighterApi({
+        requestAccess: async () => {
+          throw new Error("User declined the request");
+        },
+      }),
+    });
+    await expectWalletError(() => accessWallet.connect(), "rejected");
+
+    const signingWallet = new FreighterAdapter({
+      api: freighterApi({
+        signTransaction: async () => {
+          throw new Error("User rejected signing");
+        },
+      }),
+    });
+    const { address } = await signingWallet.connect();
+    await expectWalletError(
+      () => signingWallet.signTransaction(unsignedXDR(address), signOptions()),
+      "rejected"
+    );
+  });
 });
 
 describe("XBullAdapter", () => {
@@ -359,6 +454,70 @@ describe("XBullAdapter", () => {
     const wallet = new XBullAdapter();
     assert.equal(await wallet.isAvailable(), false);
     await expectWalletError(() => wallet.connect(), "not_installed");
+  });
+
+  test("reports configured network metadata and forwards the passphrase", async () => {
+    const publicKey = Keypair.random().publicKey();
+    let seenParams: XBullSignParams | undefined;
+    const wallet = new XBullAdapter({
+      sdk: {
+        connect: async () => ({ publicKey }),
+        getPublicKey: async () => publicKey,
+        signXDR: async (xdr: string, params) => {
+          seenParams = params;
+          return { signedXDR: xdr };
+        },
+      },
+      network: "TESTNET",
+      networkPassphrase: TESTNET_PASSPHRASE,
+    });
+
+    const connection = await wallet.connect();
+    assert.equal(connection.address, publicKey);
+    assert.equal(connection.network, "TESTNET");
+    assert.equal(connection.networkPassphrase, TESTNET_PASSPHRASE);
+
+    await wallet.signTransaction(unsignedXDR(publicKey), signOptions());
+    assert.equal(seenParams?.networkPassphrase, TESTNET_PASSPHRASE);
+    assert.equal(seenParams?.network, "TESTNET");
+    assert.equal(seenParams?.publicKey, publicKey);
+  });
+
+  test("reports a missing signing capability as not_installed", async () => {
+    const publicKey = Keypair.random().publicKey();
+    const wallet = new XBullAdapter({
+      sdk: { getPublicKey: async () => publicKey },
+    });
+
+    assert.equal(await wallet.isAvailable(), true);
+    await expectWalletError(
+      () => wallet.signTransaction(unsignedXDR(publicKey), signOptions()),
+      "not_installed"
+    );
+  });
+
+  test("normalizes thrown user rejections for access and signing", async () => {
+    const accessWallet = new XBullAdapter({
+      sdk: xbullSdk({
+        connect: async () => {
+          throw new Error("Request cancelled by user");
+        },
+      }),
+    });
+    await expectWalletError(() => accessWallet.connect(), "rejected");
+
+    const signingWallet = new XBullAdapter({
+      sdk: xbullSdk({
+        signXDR: async () => {
+          throw new Error("User rejected signing");
+        },
+      }),
+    });
+    const { address } = await signingWallet.connect();
+    await expectWalletError(
+      () => signingWallet.signTransaction(unsignedXDR(address), signOptions()),
+      "rejected"
+    );
   });
 });
 
@@ -450,5 +609,130 @@ describe("AlbedoAdapter", () => {
     const wallet = new AlbedoAdapter();
     assert.equal(await wallet.isAvailable(), false);
     await expectWalletError(() => wallet.connect(), "not_installed");
+  });
+
+  test("reports configured network metadata from options", async () => {
+    const wallet = new AlbedoAdapter({
+      provider: albedoProvider(),
+      network: "testnet",
+      networkPassphrase: TESTNET_PASSPHRASE,
+    });
+
+    const connection = await wallet.connect();
+    assert.equal(connection.network, "testnet");
+    assert.equal(connection.networkPassphrase, TESTNET_PASSPHRASE);
+  });
+
+  test("reports a missing signing capability as not_installed", async () => {
+    const publicKey = Keypair.random().publicKey();
+    const wallet = new AlbedoAdapter({
+      provider: { publicKey: async () => ({ pubkey: publicKey }) },
+    });
+
+    assert.equal(await wallet.isAvailable(), true);
+    await expectWalletError(
+      () => wallet.signTransaction(unsignedXDR(publicKey), signOptions()),
+      "not_installed"
+    );
+  });
+
+  test("normalizes thrown user rejections for account and signing requests", async () => {
+    const accountWallet = new AlbedoAdapter({
+      provider: albedoProvider({
+        publicKey: async () => {
+          throw new Error("User denied the request");
+        },
+      }),
+    });
+    await expectWalletError(() => accountWallet.connect(), "rejected");
+
+    const signingWallet = new AlbedoAdapter({
+      provider: albedoProvider({
+        tx: async () => {
+          throw new Error("User rejected signing");
+        },
+      }),
+    });
+    const { address } = await signingWallet.connect();
+    await expectWalletError(
+      () => signingWallet.signTransaction(unsignedXDR(address), signOptions()),
+      "rejected"
+    );
+  });
+});
+
+describe("WalletAdapter parity", () => {
+  function unavailableAdapters(): WalletAdapter[] {
+    return [
+      new FreighterAdapter(),
+      new XBullAdapter(),
+      new AlbedoAdapter(),
+      new MockWalletAdapter({ unavailable: true }),
+    ];
+  }
+
+  test("every adapter reports availability without throwing", async () => {
+    for (const wallet of unavailableAdapters()) {
+      assert.equal(
+        await wallet.isAvailable(),
+        false,
+        `${wallet.id} should report unavailable when no extension is present`
+      );
+    }
+    for (const wallet of [
+      new MockWalletAdapter(),
+      new FreighterAdapter({ api: freighterApi() }),
+    ]) {
+      assert.equal(
+        await wallet.isAvailable(),
+        true,
+        `${wallet.id} should report available`
+      );
+    }
+  });
+
+  test("every unavailable adapter rejects with WalletError and zero uncaught rejections", async () => {
+    const envelope = unsignedXDR(Keypair.random().publicKey());
+
+    for (const wallet of unavailableAdapters()) {
+      const followUpCode: WalletErrorCode =
+        wallet.id === "mock" ? "not_connected" : "not_installed";
+
+      const failures: Array<{
+        action: string;
+        error: unknown;
+        expectedCode: WalletErrorCode;
+      }> = [
+        {
+          action: "connect",
+          error: await capture(() => wallet.connect()),
+          expectedCode: "not_installed",
+        },
+        {
+          action: "getAddress",
+          error: await capture(() => wallet.getAddress()),
+          expectedCode: followUpCode,
+        },
+        {
+          action: "signTransaction",
+          error: await capture(() =>
+            wallet.signTransaction(envelope, signOptions())
+          ),
+          expectedCode: followUpCode,
+        },
+      ];
+
+      for (const failure of failures) {
+        if (!isWalletError(failure.error)) {
+          throw new Error(
+            `${wallet.id} ${failure.action} should reject with WalletError, got ${String(
+              failure.error
+            )}`
+          );
+        }
+        assert.equal(failure.error.code, failure.expectedCode);
+        assert.equal(failure.error.wallet, wallet.id);
+      }
+    }
   });
 });
