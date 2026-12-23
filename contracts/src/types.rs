@@ -188,7 +188,7 @@ pub enum DataKey {
     EmergencyPauseState,
     // Minimum escrow amount floor per token (Issue 266)
     MinTokenAmount(Address),
-    // Admin-configurable escrow lock-duration bounds
+    // Admin-configurable escrow lock duration bounds
     MinLockDuration,
     MaxLockDuration,
 }
@@ -233,4 +233,34 @@ pub struct AnchorStake {
     pub token: Address,
     pub amount: i128,
     pub staked_at: u64,
+}
+
+/// Lifecycle state of a single escrow milestone tranche (Issue 45).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MilestoneStatus {
+    Pending,
+    Approved,
+    Refunded,
+}
+
+/// One tranche of a milestone-gated escrow (Issue 45).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Milestone {
+    pub amount: i128,
+    pub description_hash: BytesN<32>,
+    pub status: MilestoneStatus,
+}
+
+/// Platform fee configuration with optional timelocked rate update (Issue 44).
+///
+/// `pending_fee_change`, when present, holds two `u64` values:
+/// `[proposed_fee_bps, proposed_at_timestamp]`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeConfig {
+    pub fee_recipient: Address,
+    pub fee_bps: u32,
+    pub pending_fee_change: Option<Vec<u64>>,
 }

@@ -74,15 +74,21 @@ export function validateDestination(destination: string): string {
 
 /**
  * Validates a decimal amount string and returns its canonical form
- * (no leading zeros, no trailing fractional zeros). Rejects exponents, signs,
- * zero, more than 7 decimals, and values beyond the int64 stroop limit.
+ * (no leading zeros, no trailing fractional zeros). Trims surrounding
+ * whitespace and accepts empty trailing/leading decimal parts such as
+ * "10." or ".5" by normalizing them to "10" or "0.5". Rejects exponents,
+ * signs, zero, more than 7 decimals, and values beyond the int64 stroop limit.
  */
 export function normalizeAmount(amount: string): string {
   const value = (amount ?? "").trim();
-  if (!/^\d+(\.\d+)?$/.test(value)) {
+  if (!value) {
+    throw new Error("Amount is required.");
+  }
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) {
     throw new Error(`Invalid amount: "${amount}". Use a plain positive decimal such as 125.50.`);
   }
-  const [rawInt, rawFrac = ""] = value.split(".");
+  const [rawWhole, rawFrac = ""] = value.split(".");
+  const rawInt = rawWhole === "" ? "0" : rawWhole;
   if (rawFrac.length > STELLAR_AMOUNT_DECIMALS) {
     throw new Error(`Amount supports at most ${STELLAR_AMOUNT_DECIMALS} decimal places.`);
   }

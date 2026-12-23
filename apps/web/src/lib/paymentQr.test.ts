@@ -92,8 +92,16 @@ describe("normalizeAmount", () => {
     assert.strictEqual(normalizeAmount("922337203685.4775807"), "922337203685.4775807");
   });
 
-  test("rejects zero, negatives, exponents, and junk", () => {
-    for (const bad of ["0", "0.0000000", "-1", "1e5", "abc", "", "1.", ".5", "1,000", "Infinity"]) {
+  test("normalizes whitespace and trailing or leading decimal points", () => {
+    assert.strictEqual(normalizeAmount(" 10. "), "10");
+    assert.strictEqual(normalizeAmount("10."), "10");
+    assert.strictEqual(normalizeAmount(".5"), "0.5");
+    assert.strictEqual(normalizeAmount(" 000.5000 "), "0.5");
+    assert.strictEqual(normalizeAmount("\t125.50\n"), "125.5");
+  });
+
+  test("rejects zero, empty, negative, exponents, and junk", () => {
+    for (const bad of ["0", "0.", "0.0000000", "-1", "1e5", "abc", "", "   ", "1,000", "Infinity"]) {
       assert.throws(() => normalizeAmount(bad), Error, `expected "${bad}" to be rejected`);
     }
   });
@@ -163,6 +171,21 @@ describe("buildSep7PayUri", () => {
     const query = uri.split("?")[1];
     assert.ok(!/[ +/]/.test(query.replace(/%[0-9A-F]{2}/g, "")), `unencoded reserved char in ${query}`);
     assert.strictEqual(parseSep7Uri(uri).params.msg, "Escrow #42 & fees");
+  });
+
+  test("trims memo whitespace and round-trips unicode/special characters", () => {
+    const uri = buildSep7PayUri({
+      destination: `  ${DEST}  `,
+      amount: " 10.00 ",
+      memoHashHex: `  ${MEMO_HEX}  `,
+      message: "  Ref: #42 / café & tea?  ",
+    });
+    const { params } = parseSep7Uri(uri);
+    assert.strictEqual(params.destination, DEST);
+    assert.strictEqual(params.amount, "10");
+    assert.strictEqual(params.msg, "Ref: #42 / café & tea?");
+    assert.strictEqual(memoHashBase64ToHex(params.memo), MEMO_HEX);
+    assert.ok(uri.includes("msg=Ref%3A%20%2342%20%2F%20caf%C3%A9%20%26%20tea%3F"));
   });
 
   test("omits network_passphrase on the public network (SEP-0007 default)", () => {
@@ -267,6 +290,27 @@ describe("buildPaymentQrModel", () => {
     assert.strictEqual(badMemo.ok, false);
   });
 
+  test("accepts normalized trailing-decimal and whitespace amounts in URI", () => {
+    const model = buildPaymentQrModel({ destination: ` ${DEST} `, amount: " 10. " });
+    assert.ok(model.ok);
+    assert.strictEqual(model.amount, "10");
+    assert.strictEqual(model.destination, DEST);
+    assert.strictEqual(parseSep7Uri(model.uri).params.amount, "10");
+  });
+
+  test("rejects invalid destinations and empty or zero amounts before building a QR", () => {
+    const contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    for (const input of [
+      { destination: contractId, amount: "10" },
+      { destination: DEST.slice(0, 40), amount: "10" },
+      { destination: DEST, amount: "" },
+      { destination: DEST, amount: "   " },
+      { destination: DEST, amount: "0." },
+    ]) {
+      assert.strictEqual(buildPaymentQrModel(input).ok, false);
+    }
+  });
+
   test("refuses payloads too large to scan", () => {
     const source = new Account(Keypair.random().publicKey(), "1");
     const builder = new TransactionBuilder(source, { fee: "100", networkPassphrase: Networks.TESTNET });
@@ -361,5 +405,14 @@ describe("<PaymentQR /> rendering", () => {
     assert.ok(html.includes("Unable to generate payment QR code"));
     assert.ok(!html.includes("<svg data-testid=\"payment-qr-svg\""));
     assert.ok(!html.includes("payment-qr-svg"));
+  });
+
+  test("never renders a QR canvas for a non-G destination or whitespace destination", () => {
+    const contractId = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    for (const destination of [contractId, "   ", DEST.slice(0, 40)]) {
+      const html = renderToStaticMarkup(React.createElement(PaymentQR, { destination, amount: "10" }));
+      assert.ok(html.includes("Unable to generate payment QR code"));
+      assert.ok(!html.includes("payment-qr-svg"));
+    }
   });
 });

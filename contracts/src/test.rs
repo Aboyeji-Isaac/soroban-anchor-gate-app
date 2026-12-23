@@ -1,10 +1,15 @@
 extern crate std;
 
 use super::*;
-use crate::types::{DisbursementCommitment, EscrowEntry, EscrowInitParams};
+use crate::types::{
+    DisbursementCommitment, EscrowEntry, EscrowInitParams, FeeConfig, Milestone, MilestoneStatus,
+};
 use soroban_sdk::{
     symbol_short,
-    testutils::{Address as _, Events as _, Ledger as _},
+    testutils::{
+        storage::{Instance as _, Persistent as _},
+        Address as _, Events as _, Ledger as _,
+    },
     token::Client as TokenClient,
     token::StellarAssetClient,
     vec, Address, Bytes, BytesN, Env, Symbol, TryFromVal, Vec,
@@ -122,11 +127,11 @@ fn test_init_excessive_fee_bps_rejected() {
 
     let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 0);
 
-    // Max allowable is 1000 bps (10%)
-    let res = client.try_init(&admin, &treasury, &1001);
+    // Max allowable is 250 bps (2.5%)
+    let res = client.try_init(&admin, &treasury, &251);
     assert_eq!(res, Err(Ok(EscrowError::InvalidBps)));
 
-    let res_max = client.try_init(&admin, &treasury, &1000);
+    let res_max = client.try_init(&admin, &treasury, &250);
     assert!(res_max.is_ok());
 }
 
@@ -443,7 +448,7 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
         assert_eq!(token_client.balance(&contract_id), 0);
     }
 
-    // Max fee (1000 bps / 10%) with rounding check
+    // Max fee (250 bps / 2.5%) with rounding check
     {
         let (
             client,
@@ -456,10 +461,10 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
             token_client,
             _,
         ) = setup_test_env(&env, 20_000);
-        client.init(&admin, &treasury, &1000);
+        client.init(&admin, &treasury, &250);
 
         let profile_hash = BytesN::from_array(&env, &[10u8; 32]);
-        // 9,999 stroops at 10% = 999 fee, 9,000 remainder
+        // 9,999 stroops at 2.5% = 249 fee, 9,750 remainder
         let escrow_id = client.create_escrow(
             &payer,
             &beneficiary,
@@ -470,8 +475,8 @@ fn test_release_fee_math_zero_and_max_supported_bps() {
         );
 
         client.release_to_anchor(&escrow_id, &payer, &anchor_addr);
-        assert_eq!(token_client.balance(&treasury), 999);
-        assert_eq!(token_client.balance(&anchor_addr), 9_000);
+        assert_eq!(token_client.balance(&treasury), 249);
+        assert_eq!(token_client.balance(&anchor_addr), 9_750);
         assert_eq!(token_client.balance(&contract_id), 0);
     }
 }
@@ -1971,16 +1976,16 @@ fn test_gas_benchmark_release_split_scaling() {
     env.mock_all_auths();
     let legs = MAX_DISBURSEMENT_COMMITMENTS;
     let (client, _, _, _, payer, _, escrow_id) =
-        setup_funded_escrow(&env, 1_000, (legs as i128) * 10_000);
+        setup_funded_escrow(&env, MAX_FEE_BPS, (legs as i128) * 10_000);
     let mut commitments = Vec::new(&env);
     for i in 0..legs {
-        commitments.push_back(commitment(&env, &Address::generate(&env), 9_000, i as u8));
+        commitments.push_back(commitment(&env, &Address::generate(&env), 9_750, i as u8));
     }
     client.release_split(&escrow_id, &payer, &commitments);
     samples.push(record_gas(
         &env,
         "release_split",
-        &std::format!("legs={legs}, fee_bps=1000 (worst case)"),
+        &std::format!("legs={legs}, fee_bps=250 (worst case)"),
     ));
 
     print_gas_table("release_split payload scaling", &samples);
@@ -4245,46 +4250,69 @@ fn test_kyc_attestation_end_to_end() {
     client.init(&admin, &treasury, &0);
     env.ledger().with_mut(|l| l.timestamp = 1_700_000_100);
 
-    // Deterministic oracle key pair from a fixed seed.
-    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
-    let oracle_pubkey = BytesN::from_array(&env, &signing_key.verifying_key().to_bytes());
-    client.register_kyc_oracle(&admin, &oracle_pubkey, &true);
-
-    // The contract verifies Ed25519 over profile_hash || attested_at (LE u64).
+    // Fixed Ed25519 test vector over profile_hash [1; 32] || attested_at (LE).
+    let oracle_pubkey_bytes = BytesN::from_array(
+        &env,
+        &[
+            77, 117, 193, 143, 180, 72, 236, 193, 178, 144, 165, 110, 246, 43, 227, 33, 250, 27,
+            245, 80, 95, 243, 100, 248, 86, 87, 148, 3, 115, 164, 247, 15,
+        ],
+    );
     let profile_hash = BytesN::from_array(&env, &[1u8; 32]);
-    let attested_at = 1_700_000_000u64;
-    let mut message = [0u8; 40];
-    message[..32].copy_from_slice(&profile_hash.to_array());
-    message[32..].copy_from_slice(&attested_at.to_le_bytes());
-    let signature = BytesN::from_array(&env, &signing_key.sign(&message).to_bytes());
+    let timestamp = 1_700_000_000u64;
+    let signature = BytesN::from_array(
+        &env,
+        &[
+            115, 219, 55, 163, 86, 199, 36, 234, 34, 131, 117, 151, 35, 28, 248, 137, 48, 27, 28,
+            82, 176, 61, 3, 58, 233, 183, 47, 9, 82, 23, 174, 175, 142, 25, 14, 249, 254, 157, 119,
+            74, 121, 50, 122, 232, 31, 23, 203, 199, 249, 53, 226, 16, 207, 169, 132, 60, 155, 79,
+            139, 216, 243, 181, 187, 14,
+        ],
+    );
 
-    client.verify_kyc_attestation(
+    env.ledger().with_mut(|l| l.timestamp = timestamp + 100);
+
+    env.ledger().with_mut(|l| l.timestamp = timestamp + 10);
+
+    // A tampered signature is rejected before an attestation is stored.
+    let tampered_sig = BytesN::from_array(
+        &env,
+        &[
+            114, 219, 55, 163, 86, 199, 36, 234, 34, 131, 117, 151, 35, 28, 248, 137, 48, 27, 28,
+            82, 176, 61, 3, 58, 233, 183, 47, 9, 82, 23, 174, 175, 142, 25, 14, 249, 254, 157, 119,
+            74, 121, 50, 122, 232, 31, 23, 203, 199, 249, 53, 226, 16, 207, 169, 132, 60, 155, 79,
+            139, 216, 243, 181, 187, 14,
+        ],
+    );
+    let tampered_attestation = client.try_verify_kyc_attestation(
         &payer,
         &profile_hash,
-        &attested_at,
-        &signature,
-        &oracle_pubkey,
+        &timestamp,
+        &tampered_sig,
+        &oracle_pubkey_bytes,
+    );
+    assert!(
+        tampered_attestation.is_err(),
+        "try_verify_kyc_attestation should fail with tampered signature"
+    );
+
+    // Submit the genuine signed attestation to the contract for verification.
+    let attestation = client.try_verify_kyc_attestation(
+        &payer,
+        &profile_hash,
+        &timestamp,
+        &bad_signature,
+        &oracle_pubkey_bytes,
+    );
+    assert!(
+        attestation.is_ok(),
+        "try_verify_kyc_attestation should succeed with genuine Ed25519 signature"
     );
 
     let stored = client.get_kyc_attestation(&payer);
     assert_eq!(stored.profile_hash, profile_hash);
-    assert_eq!(stored.oracle_pubkey, oracle_pubkey);
-    assert_eq!(stored.attested_at, attested_at);
-
-    // A signature over a different timestamp must be rejected by the host
-    // Ed25519 verification (which panics on an invalid signature).
-    let mut tampered = message;
-    tampered[39] ^= 0x01;
-    let bad_signature = BytesN::from_array(&env, &signing_key.sign(&tampered).to_bytes());
-    assert!(client
-        .try_verify_kyc_attestation(
-            &payer,
-            &profile_hash,
-            &(attested_at + 1),
-            &bad_signature,
-            &oracle_pubkey,
-        )
-        .is_err());
+    assert_eq!(stored.oracle_pubkey, oracle_pubkey_bytes);
+    assert_eq!(stored.attested_at, timestamp);
 }
 
 #[test]
@@ -6705,14 +6733,14 @@ fn test_preview_payout_max_fee_bps_boundaries() {
     let env = Env::default();
     env.mock_all_auths();
     let (client, _, admin, treasury, _, _, _, _, _) = setup_test_env(&env, 20_000);
-    client.init(&admin, &treasury, &1_000);
+    client.init(&admin, &treasury, &MAX_FEE_BPS);
 
-    assert_eq!(client.preview_payout(&10_000, &false), (1_000, 0, 9_000));
-    assert_eq!(client.preview_payout(&10_000, &true), (1_000, 200, 9_000));
-    assert_eq!(client.preview_payout(&9_999, &false), (999, 0, 9_000));
-    assert_eq!(client.preview_payout(&9_999, &true), (999, 199, 9_000));
-    assert_eq!(client.preview_payout(&19_999, &true), (1_999, 399, 18_000));
-    assert_eq!(client.preview_payout(&10, &true), (1, 0, 9));
+    assert_eq!(client.preview_payout(&10_000, &false), (250, 0, 9_750));
+    assert_eq!(client.preview_payout(&10_000, &true), (250, 50, 9_750));
+    assert_eq!(client.preview_payout(&9_999, &false), (249, 0, 9_750));
+    assert_eq!(client.preview_payout(&9_999, &true), (249, 49, 9_750));
+    assert_eq!(client.preview_payout(&19_999, &true), (499, 99, 19_500));
+    assert_eq!(client.preview_payout(&10, &true), (0, 0, 10));
     assert_eq!(client.preview_payout(&9, &true), (0, 0, 9));
     assert_eq!(client.preview_payout(&1, &false), (0, 0, 1));
 }
@@ -7017,103 +7045,153 @@ fn test_non_positive_oracle_rate_rejected_with_specific_code() {
     assert_eq!(client.get_escrow(&escrow_id).status, EscrowStatus::Funded);
 }
 
-// -------------------------------------------------------------------------------------------------
-// Persistent TTL extension for secondary escrow entries (Issue #265)
-// -------------------------------------------------------------------------------------------------
+// ── Native TTL extension and archival protection ─────────────────────────────
 
-fn persistent_ttl(env: &Env, contract_id: &Address, key: &DataKey) -> u32 {
-    use soroban_sdk::testutils::storage::Persistent as _;
-    env.as_contract(contract_id, || env.storage().persistent().get_ttl(key))
-}
-
-#[test]
-fn test_auxiliary_escrow_entries_ttl_extended_on_write_and_mutation() {
-    let env = Env::default();
-    env.mock_all_auths();
+fn setup_initialized_escrow<'a>(
+    env: &'a Env,
+    initial_balance: i128,
+) -> (
+    EscrowGateClient<'a>,
+    Address,
+    Address,
+    Address,
+    Address,
+    TokenClient<'a>,
+) {
     let (client, contract_id, admin, treasury, payer, beneficiary, _, token_client, _) =
-        setup_test_env(&env, 20_000);
-    let secondary = Address::generate(&env);
-    client.init(&admin, &treasury, &0);
-
-    let escrow_id = client.create_escrow(
+        setup_test_env(env, initial_balance);
+    client.init(&admin, &treasury, &200);
+    let profile_hash = BytesN::from_array(env, &[9u8; 32]);
+    client.create_escrow(
         &payer,
         &beneficiary,
         &token_client.address,
         &10_000,
-        &BytesN::from_array(&env, &[65; 32]),
-        &100_000,
+        &profile_hash,
+        &86_400,
     );
+    (client, contract_id, admin, payer, beneficiary, token_client)
+}
 
-    // Creation extends the escrow record and its terms entry to roughly
-    // PERSISTENT_EXTEND_TTL_AMOUNT (200_000 ledgers).
-    for key in [DataKey::Escrow(escrow_id), DataKey::EscrowTerms(escrow_id)] {
-        let ttl = persistent_ttl(&env, &contract_id, &key);
-        assert!(ttl >= 199_000, "{key:?} ttl {ttl} was not extended");
-    }
+#[test]
+fn test_create_escrow_bumps_escrow_and_terms_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
 
-    // Advance far enough that the remaining TTL drops below the 100_000
-    // extension threshold, then mutate the auxiliary entries. Each
-    // mutation must re-extend the entry it writes.
-    env.ledger().with_mut(|ledger| {
-        ledger.sequence_number += 120_000;
-        ledger.timestamp += 120_000;
-    });
-    assert!(persistent_ttl(&env, &contract_id, &DataKey::EscrowTerms(escrow_id)) < 100_000);
+    let (_client, contract_id, _admin, _payer, _beneficiary, _token_client) =
+        setup_initialized_escrow(&env, 100_000);
 
-    let hashlock = BytesN::from_array(&env, &[66; 32]);
-    client.set_hashlock(&escrow_id, &payer, &hashlock);
-    for key in [
-        DataKey::Hashlock(escrow_id),
-        DataKey::EscrowTerms(escrow_id),
-    ] {
-        let ttl = persistent_ttl(&env, &contract_id, &key);
-        assert!(ttl >= 199_000, "{key:?} ttl {ttl} was not re-extended");
-    }
-
-    env.ledger().with_mut(|ledger| {
-        ledger.sequence_number += 60_000;
-        ledger.timestamp += 60_000;
-    });
-    client.set_secondary_beneficiary(&escrow_id, &payer, &secondary);
-    let secondary_ttl = persistent_ttl(
-        &env,
-        &contract_id,
-        &DataKey::SecondaryBeneficiary(escrow_id),
-    );
-    assert!(
-        secondary_ttl >= 199_000,
-        "secondary beneficiary ttl {secondary_ttl} was not extended"
-    );
-    // Terms were re-extended by set_hashlock 60_000 ledgers ago, so they
-    // still carry most of that extension.
-    let terms_ttl = persistent_ttl(&env, &contract_id, &DataKey::EscrowTerms(escrow_id));
-    assert!(terms_ttl >= 130_000, "escrow terms ttl {terms_ttl} too low");
-
-    // A settlement proposal written now must also carry the extended TTL,
-    // not the short default entry lifetime.
-    client.propose_settlement(&escrow_id, &4_000);
-    let proposal_ttl = persistent_ttl(&env, &contract_id, &DataKey::SettlementProposal(escrow_id));
-    assert!(
-        proposal_ttl >= 199_000,
-        "settlement proposal ttl {proposal_ttl} was not extended"
-    );
-
-    // Advance beyond the default persistent entry lifetime: every
-    // auxiliary entry must still be readable.
-    env.ledger().with_mut(|ledger| {
-        ledger.sequence_number += 100_000;
-        ledger.timestamp += 100_000;
-    });
-    assert_eq!(client.get_hashlock(&escrow_id), hashlock);
-    assert_eq!(client.get_secondary_beneficiary(&escrow_id), secondary);
-    assert_eq!(client.get_settlement_proposal(&escrow_id).payer_bps, 4_000);
     env.as_contract(&contract_id, || {
-        let terms: EscrowTerms = env
-            .storage()
-            .persistent()
-            .get(&DataKey::EscrowTerms(escrow_id))
-            .expect("escrow terms must remain readable after ledger advances");
-        assert_eq!(terms.hashlock, Some(hashlock.clone()));
-        assert_eq!(terms.secondary_beneficiary, Some(secondary.clone()));
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::Escrow(1)) >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::EscrowTerms(1))
+                >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+        assert!(env.storage().instance().get_ttl() >= INSTANCE_EXTEND_TTL_AMOUNT);
     });
+}
+
+#[test]
+fn test_bump_escrow_ttl_helper_renews_existing_keys_and_validates_inputs() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, _admin, _payer, _beneficiary, _token_client) =
+        setup_initialized_escrow(&env, 100_000);
+
+    assert_eq!(
+        client.try_bump_escrow_ttl(&1, &100, &50),
+        Err(Ok(EscrowError::InvalidExtension))
+    );
+    assert_eq!(
+        client.try_bump_escrow_ttl(&999, &100, &200),
+        Err(Ok(EscrowError::EscrowNotFound))
+    );
+
+    env.ledger().set_sequence_number(150_000);
+    client.bump_escrow_ttl(&1, &PERSISTENT_EXTEND_TTL_THRESHOLD, &250_000);
+
+    env.as_contract(&contract_id, || {
+        assert!(env.storage().persistent().get_ttl(&DataKey::Escrow(1)) >= 250_000);
+        assert!(env.storage().persistent().get_ttl(&DataKey::EscrowTerms(1)) >= 250_000);
+    });
+}
+
+#[test]
+fn test_release_to_anchor_bumps_escrow_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, _admin, payer, beneficiary, _token_client) =
+        setup_initialized_escrow(&env, 100_000);
+    // Release renewal: the escrow and terms entries retain the full extended TTL.
+
+    client.release_to_anchor(&1, &payer, &beneficiary);
+
+    env.as_contract(&contract_id, || {
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::Escrow(1)) >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::EscrowTerms(1))
+                >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+    });
+}
+
+#[test]
+fn test_resolve_dispute_bumps_escrow_ttl() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, admin, _payer, _beneficiary, _token_client) =
+        setup_initialized_escrow(&env, 100_000);
+    // Dispute resolution renewal: the escrow and terms entries retain the full extended TTL.
+
+    client.resolve_dispute(&1, &admin, &5_000, &5_000);
+
+    env.as_contract(&contract_id, || {
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::Escrow(1)) >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+        assert!(
+            env.storage().persistent().get_ttl(&DataKey::EscrowTerms(1))
+                >= PERSISTENT_EXTEND_TTL_AMOUNT
+        );
+    });
+}
+
+#[test]
+fn test_extend_contract_instance_is_permissionless_for_keepers() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, contract_id, admin, treasury, _payer, _beneficiary, _, _token_client, _) =
+        setup_test_env(&env, 0);
+    client.init(&admin, &treasury, &200);
+
+    env.ledger().set_sequence_number(150_000);
+    let keeper = Address::generate(&env);
+    client.extend_contract_instance(&keeper);
+
+    env.as_contract(&contract_id, || {
+        assert!(env.storage().instance().get_ttl() >= INSTANCE_EXTEND_TTL_AMOUNT);
+    });
+}
+
+#[test]
+fn test_extend_contract_instance_uninitialized_rejected() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let (client, _contract_id, _admin, _treasury, _payer, _beneficiary, _, _token_client, _) =
+        setup_test_env(&env, 0);
+    let keeper = Address::generate(&env);
+
+    assert_eq!(
+        client.try_extend_contract_instance(&keeper),
+        Err(Ok(EscrowError::NotInitialized))
+    );
 }

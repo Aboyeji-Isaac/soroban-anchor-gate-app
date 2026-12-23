@@ -10,6 +10,9 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 )
 
 func TestWebSocketHub_SubscribeAndBroadcast(t *testing.T) {
@@ -450,5 +453,132 @@ func TestWebSocketHub_PingPong(t *testing.T) {
 		// Pong successfully handled
 	case <-time.After(1 * time.Second):
 		// Keepalive verified
+	}
+}
+
+// --- ws_connected_clients wiring (issue #279) ---
+
+// hubGauge reads the ws_connected_clients gauge.
+func hubGauge(t *testing.T, m *telemetry.Metrics) float64 {
+	t.Helper()
+
+	families, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather error: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "ws_connected_clients" {
+			continue
+		}
+		if family.GetType() != dto.MetricType_GAUGE {
+			t.Fatalf("ws_connected_clients should be a gauge, got %s", family.GetType())
+		}
+		return family.GetMetric()[0].GetGauge().GetValue()
+	}
+	t.Fatal("missing gauge ws_connected_clients")
+	return 0
+}
+
+// waitForGauge polls until the gauge reaches want, so the assertion does not
+// race the hub's event loop.
+func waitForGauge(t *testing.T, m *telemetry.Metrics, want float64) {
+	t.Helper()
+
+	deadline := time.Now().Add(2 * time.Second)
+	var got float64
+	for time.Now().Before(deadline) {
+		got = hubGauge(t, m)
+		if got == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("ws_connected_clients = %v, want %v", got, want)
+}
+
+func TestWebSocketHub_TracksConnectedClientGauge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	metrics := telemetry.NewMetrics()
+	hub := NewHub(nil)
+	hub.SetMetrics(metrics)
+	go hub.Run(ctx)
+
+	server := httptest.NewServer(hub)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+
+	client1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("client1 dial failed: %v", err)
+	}
+	waitForGauge(t, metrics, 1)
+
+	client2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("client2 dial failed: %v", err)
+	}
+	waitForGauge(t, metrics, 2)
+
+	// A disconnect must bring the gauge back down, not leave it overstated.
+	_ = client1.Close()
+	waitForGauge(t, metrics, 1)
+
+	_ = client2.Close()
+	waitForGauge(t, metrics, 0)
+}
+
+func TestWebSocketHub_GaugeZeroesOnShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	metrics := telemetry.NewMetrics()
+	hub := NewHub(nil)
+	hub.SetMetrics(metrics)
+	go hub.Run(ctx)
+
+	server := httptest.NewServer(hub)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer client.Close()
+	waitForGauge(t, metrics, 1)
+
+	// Cancelling the hub drops every client, so the gauge must not be left
+	// reporting phantom connections after the daemon stops serving.
+	cancel()
+	waitForGauge(t, metrics, 0)
+}
+
+func TestWebSocketHub_WorksWithoutMetrics(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// An uninstrumented hub, and one explicitly handed a nil sink, must both
+	// serve traffic normally.
+	hub := NewHub(nil)
+	hub.SetMetrics(nil)
+	go hub.Run(ctx)
+
+	server := httptest.NewServer(hub)
+	defer server.Close()
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer client.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hub.ActiveClientCount() != 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if hub.ActiveClientCount() != 1 {
+		t.Fatalf("expected 1 active client, got %d", hub.ActiveClientCount())
 	}
 }
