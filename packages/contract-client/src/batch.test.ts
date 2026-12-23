@@ -15,11 +15,14 @@ import {
   submitSignedXDR,
 } from "./batch";
 import type { ContractCall } from "./batch";
+import { ContractError, ContractErrorCode } from "./errors";
 import { MockWalletAdapter } from "./wallets";
 
 const contractId =
   "CBIHLECKLMXYK6FPHSGGVYF6AHNFRHR3T5EIFIS3PFQDFKDQWNR25PHT";
 const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
+const MAINNET_PASSPHRASE = "Public Global Stellar Network ; September 2015";
+const RPC_URL = "https://soroban-testnet.stellar.org";
 const HASH = "ab".repeat(32);
 
 function invocation(overrides: Partial<ContractCall> = {}): ContractCall {
@@ -177,6 +180,90 @@ describe("buildUnsignedXDR", () => {
       /28 UTF-8 bytes/
     );
   });
+
+  test("accepts the exact memo and zero-fee boundaries", () => {
+    const decoded = decodeTransactionXDR(
+      buildUnsignedXDR(invocation({ memo: "x".repeat(28), fee: "0" })),
+      TESTNET_PASSPHRASE
+    );
+    if (decoded instanceof FeeBumpTransaction) throw new Error("unexpected");
+    assert.equal(decoded.fee, "0");
+    assert.equal(decoded.memo.type, "text");
+    const memoValue = decoded.memo.value;
+    const memoText =
+      typeof memoValue === "string"
+        ? memoValue
+        : new TextDecoder().decode(memoValue as unknown as Uint8Array);
+    assert.equal(memoText, "x".repeat(28));
+  });
+
+  test("rejects fractional, negative, and non-numeric inputs", () => {
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ timeoutSeconds: 1.5 })),
+      /timeoutSeconds/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ timeoutSeconds: Number.NaN })),
+      /timeoutSeconds/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ timeoutSeconds: Number.POSITIVE_INFINITY })),
+      /timeoutSeconds/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ sequence: "-1" })),
+      /sequence/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ sequence: "1.5" })),
+      /sequence/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ fee: "1.5" })),
+      /fee/
+    );
+    assert.throws(
+      () => buildUnsignedXDR(invocation({ fee: "-1" })),
+      /fee/
+    );
+  });
+
+  test("assigns incremental sequence numbers across a batch without collisions", () => {
+    const sourceAccount = Keypair.random().publicKey();
+    const base = 9_007_199_254_740_993n; // 2^53 + 1, beyond Number.MAX_SAFE_INTEGER
+    const envelopes = Array.from({ length: 5 }, (_, index) =>
+      buildUnsignedXDR(
+        invocation({
+          sourceAccount,
+          sequence: String(base + BigInt(index)),
+          args: [nativeToScVal(BigInt(index + 1), { type: "u64" })],
+        })
+      )
+    );
+
+    const sequences = envelopes.map((envelope) => {
+      const decoded = decodeTransactionXDR(envelope, TESTNET_PASSPHRASE);
+      if (decoded instanceof FeeBumpTransaction) throw new Error("unexpected");
+      assert.equal(decoded.source, sourceAccount);
+      assert.equal(decoded.signatures.length, 0);
+      return decoded.sequence;
+    });
+
+    assert.deepEqual(
+      sequences,
+      Array.from({ length: 5 }, (_, index) => String(base + BigInt(index) + 1n))
+    );
+    assert.equal(new Set(sequences).size, sequences.length);
+  });
+
+  test("increments the zero sequence to one", () => {
+    const decoded = decodeTransactionXDR(
+      buildUnsignedXDR(invocation({ sequence: "0" })),
+      TESTNET_PASSPHRASE
+    );
+    if (decoded instanceof FeeBumpTransaction) throw new Error("unexpected");
+    assert.equal(decoded.sequence, "1");
+  });
 });
 
 describe("decodeTransactionXDR", () => {
@@ -193,6 +280,22 @@ describe("decodeTransactionXDR", () => {
     assert.throws(
       () => decodeTransactionXDR("AAAA", TESTNET_PASSPHRASE),
       /Invalid transaction XDR/
+    );
+  });
+
+  test("binds the decoded transaction hash to the supplied passphrase", () => {
+    const envelope = buildUnsignedXDR(invocation());
+    const testnet = decodeTransactionXDR(envelope, TESTNET_PASSPHRASE);
+    const mainnet = decodeTransactionXDR(envelope, MAINNET_PASSPHRASE);
+    if (testnet instanceof FeeBumpTransaction) throw new Error("unexpected");
+    if (mainnet instanceof FeeBumpTransaction) throw new Error("unexpected");
+
+    assert.equal(testnet.source, mainnet.source);
+    assert.equal(testnet.sequence, mainnet.sequence);
+    assert.equal(testnet.operations.length, mainnet.operations.length);
+    assert.notEqual(
+      testnet.hash().toString("hex"),
+      mainnet.hash().toString("hex")
     );
   });
 });
@@ -257,6 +360,106 @@ describe("submitSignedXDR", () => {
     assert.equal(error.kind, "rejected");
     assert.equal(error.retryable, false);
     assert.equal(error.hash, HASH);
+    assert.equal(error.rpcMessage, "ERROR");
+  });
+
+  test("rejects fee-bump envelopes without contacting RPC", async () => {
+    const innerKey = Keypair.random();
+    const feeKey = Keypair.random();
+    const inner = decodeTransactionXDR(
+      buildUnsignedXDR(
+        invocation({
+          sourceAccount: innerKey.publicKey(),
+          method: "release_to_anchor",
+          args: [],
+        })
+      ),
+      TESTNET_PASSPHRASE
+    );
+    if (inner instanceof FeeBumpTransaction) throw new Error("unexpected");
+    inner.sign(innerKey);
+
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      feeKey.publicKey(),
+      "200",
+      inner,
+      TESTNET_PASSPHRASE
+    );
+    feeBump.sign(feeKey);
+
+    let contacted = false;
+    const server = {
+      sendTransaction: async () => {
+        contacted = true;
+        return { status: "PENDING", hash: HASH };
+      },
+      getTransaction: async () => {
+        contacted = true;
+        return { status: "SUCCESS", ledger: 1 };
+      },
+    } as unknown as SubmissionServer;
+
+    const error = await submitSignedXDR(feeBump.toXDR(), {
+      networkPassphrase: TESTNET_PASSPHRASE,
+      server,
+    }).catch((caught: unknown) => caught);
+
+    assert.ok(error instanceof TransactionSubmissionError);
+    assert.equal(error.kind, "rejected");
+    assert.equal(error.retryable, false);
+    assert.match(error.message, /Fee-bump envelopes are not supported/);
+    assert.equal(contacted, false);
+  });
+
+  test("polls DUPLICATE responses with a hash to settlement", async () => {
+    const signed = await signedEnvelope();
+    let polls = 0;
+    const server = {
+      sendTransaction: async () => ({ status: "DUPLICATE", hash: HASH }),
+      getTransaction: async () => {
+        polls += 1;
+        return polls === 1
+          ? { status: "NOT_FOUND" }
+          : { status: "SUCCESS", ledger: 77 };
+      },
+    } as unknown as SubmissionServer;
+
+    const receipt = await submitSignedXDR(signed, {
+      networkPassphrase: TESTNET_PASSPHRASE,
+      server,
+      timeoutMs: 5_000,
+      initialDelayMs: 1,
+      maxDelayMs: 1,
+    });
+
+    assert.equal(receipt.hash, HASH);
+    assert.equal(receipt.status, "SUCCESS");
+    assert.equal(receipt.ledger, 77);
+    assert.equal(receipt.attempts, 2);
+    assert.equal(polls, 2);
+  });
+
+  test("rejects malformed envelopes and missing submission options", async () => {
+    const signed = await signedEnvelope();
+    await assert.rejects(
+      () =>
+        submitSignedXDR("not-a-valid-envelope", {
+          networkPassphrase: TESTNET_PASSPHRASE,
+          server: fakeServer(
+            { status: "PENDING", hash: HASH },
+            { status: "SUCCESS" }
+          ),
+        }),
+      /Invalid transaction XDR/
+    );
+    await assert.rejects(
+      () =>
+        submitSignedXDR(
+          signed,
+          null as unknown as Parameters<typeof submitSignedXDR>[1]
+        ),
+      /Submission options are required/
+    );
   });
 
   test("marks TRY_AGAIN_LATER responses as retryable", async () => {
@@ -295,8 +498,40 @@ describe("submitSignedXDR", () => {
 
     assert.ok(error instanceof TransactionSubmissionError);
     assert.equal(error.kind, "failed");
+    assert.equal(error.retryable, false);
     assert.equal(error.hash, HASH);
     assert.match(error.message, /did not settle successfully/);
+    assert.match(error.rpcMessage ?? "", /failed in ledger 7/);
+    assert.equal(error.contractError, undefined);
+  });
+
+  test("parses contract errors from polling failures using the configured contract ID", async () => {
+    const signed = await signedEnvelope();
+    const server = {
+      sendTransaction: async () => ({ status: "PENDING", hash: HASH }),
+      getTransaction: async () => {
+        throw new Error("HostError: Error(Contract, #5)");
+      },
+    } as unknown as SubmissionServer;
+
+    const error = await submitSignedXDR(signed, {
+      networkPassphrase: TESTNET_PASSPHRASE,
+      server,
+      config: {
+        contractId,
+        rpcUrl: RPC_URL,
+        networkPassphrase: TESTNET_PASSPHRASE,
+      },
+    }).catch((caught: unknown) => caught);
+
+    assert.ok(error instanceof TransactionSubmissionError);
+    assert.equal(error.kind, "failed");
+    assert.equal(error.retryable, false);
+    assert.equal(error.hash, HASH);
+    assert.match(error.rpcMessage ?? "", /Error\(Contract, #5\)/);
+    assert.ok(error.contractError instanceof ContractError);
+    assert.equal(error.contractError.code, ContractErrorCode.InvalidStatus);
+    assert.equal(error.contractError.contractId, contractId);
   });
 
   test("reports a polling timeout", async () => {
@@ -314,7 +549,10 @@ describe("submitSignedXDR", () => {
 
     assert.ok(error instanceof TransactionSubmissionError);
     assert.equal(error.kind, "timeout");
+    assert.equal(error.retryable, false);
+    assert.equal(error.hash, HASH);
     assert.match(error.message, /polling deadline/);
+    assert.match(error.rpcMessage ?? "", /Timed out/);
   });
 
   test("wraps transport failures as retryable", async () => {
