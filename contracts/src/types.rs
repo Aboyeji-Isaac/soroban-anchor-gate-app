@@ -188,13 +188,9 @@ pub enum DataKey {
     EmergencyPauseState,
     // Minimum escrow amount floor per token (Issue 266)
     MinTokenAmount(Address),
-    // Escrow lock duration bounds (Issue 258)
+    // Admin-configurable escrow lock duration bounds
     MinLockDuration,
     MaxLockDuration,
-    // Milestone-based phased escrow disbursement (Issue 45)
-    EscrowMilestones(u64),
-    // Timelocked tiered platform fee configuration (Issue 44)
-    FeeConfig,
 }
 
 /// Emergency circuit-breaker state (Issue 46).

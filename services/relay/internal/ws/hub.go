@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 )
 
 // EscrowUpdate represents a real-time state transition event sent to frontend clients.
@@ -50,6 +52,7 @@ type Hub struct {
 	mu       sync.RWMutex
 	upgrader websocket.Upgrader
 	logger   *slog.Logger
+	metrics  *telemetry.Metrics
 }
 
 // NewHub creates a new WebSocket Hub instance.
@@ -75,6 +78,28 @@ func NewHub(logger *slog.Logger) *Hub {
 	}
 }
 
+// SetMetrics attaches Prometheus metrics reporting to the hub. It is safe to
+// call while Run is executing.
+func (h *Hub) SetMetrics(m *telemetry.Metrics) {
+	h.mu.Lock()
+	h.metrics = m
+	h.mu.Unlock()
+}
+
+// reportClientCount publishes the current connected-client total to the
+// ws_connected_clients gauge.
+//
+// The gauge is set from len(h.clients) rather than incremented and decremented,
+// so it can never drift out of step with the hub's own view: a missed decrement
+// on a dropped or double-unregistered client would otherwise leave the gauge
+// permanently overstated. Callers must hold h.mu.
+func (h *Hub) reportClientCount() {
+	if h.metrics == nil {
+		return
+	}
+	h.metrics.SetWSConnectedClients(len(h.clients))
+}
+
 // Run executes the hub event processing loop until the context is canceled.
 func (h *Hub) Run(ctx context.Context) {
 	for {
@@ -87,12 +112,14 @@ func (h *Hub) Run(ctx context.Context) {
 				delete(h.clients, client)
 			}
 			h.subscriptions = make(map[string]map[*Client]bool)
+			h.reportClientCount()
 			h.mu.Unlock()
 			return
 
 		case client := <-h.register:
 			h.mu.Lock()
 			h.clients[client] = true
+			h.reportClientCount()
 			h.mu.Unlock()
 			h.logger.Debug("WebSocket client connected", "remote_addr", client.conn.RemoteAddr().String())
 
@@ -113,6 +140,7 @@ func (h *Hub) Run(ctx context.Context) {
 				client.escrowTopics = make(map[string]bool)
 				client.payerTopics = make(map[string]bool)
 				client.mu.Unlock()
+				h.reportClientCount()
 			}
 			h.mu.Unlock()
 			h.logger.Debug("WebSocket client disconnected and cleaned up", "remote_addr", client.conn.RemoteAddr().String())

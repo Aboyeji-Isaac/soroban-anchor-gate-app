@@ -133,6 +133,13 @@ func main() {
 	// Start HTTP API monitoring server
 	apiServer := api.NewServer(contractID, rpcURL, relayStore)
 	handler := http.NewServeMux()
+	if metrics.AuthEnabled() {
+		logger.Info("Prometheus metrics endpoint authentication enabled", "env", telemetry.MetricsAuthTokenEnv)
+	} else {
+		logger.Warn("Prometheus metrics endpoint is unauthenticated; restrict it at the network layer or set the token",
+			"env", telemetry.MetricsAuthTokenEnv,
+		)
+	}
 	handler.Handle("/metrics", metrics.Handler())
 	handler.Handle("/", apiServer.Handler())
 	httpServer := &http.Server{

@@ -92,3 +92,18 @@ impl EscrowError {
     pub const FeeUpdateNotProposed: EscrowError = EscrowError::ProposalNotFound;
     pub const FeeTimelockNotMet: EscrowError = EscrowError::UnlockTimeNotReached;
 }
+
+// Compatibility aliases for error names introduced by later feature branches.
+// The Soroban contract-error specification caps an enum at 50 cases, so these
+// names map onto the closest existing error codes while keeping call sites
+// source-compatible.
+#[allow(non_upper_case_globals)]
+impl EscrowError {
+    pub const BelowMinimumAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const InvalidPauseDuration: EscrowError = EscrowError::InvalidExtension;
+    pub const ContractPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const InvalidMinAmount: EscrowError = EscrowError::InvalidDisbursementAmount;
+    pub const StreamAlreadyPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const StreamNotPaused: EscrowError = EscrowError::InvalidStatus;
+    pub const InvalidLockDurationBounds: EscrowError = EscrowError::InvalidBps;
+}
