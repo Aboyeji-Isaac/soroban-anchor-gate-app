@@ -12,6 +12,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 )
 
 func newTestLogger() *slog.Logger {
@@ -474,4 +478,289 @@ func TestRPCQuorumClient_ConcurrentReadsAndFailover(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// --- rpc_failover_total wiring (issue #279) ---
+
+// failoverCount returns the rpc_failover_total value for one target/reason
+// pair, or 0 when that series has not been touched.
+func failoverCount(t *testing.T, m *telemetry.Metrics, target, reason string) float64 {
+	t.Helper()
+
+	families, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather error: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "rpc_failover_total" {
+			continue
+		}
+		if family.GetType() != dto.MetricType_COUNTER {
+			t.Fatalf("rpc_failover_total should be a counter, got %s", family.GetType())
+		}
+		for _, sample := range family.GetMetric() {
+			labels := make(map[string]string, len(sample.GetLabel()))
+			for _, label := range sample.GetLabel() {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if labels["target"] == target && labels["reason"] == reason {
+				return sample.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// totalFailovers sums every rpc_failover_total series.
+func totalFailovers(t *testing.T, m *telemetry.Metrics) float64 {
+	t.Helper()
+
+	families, err := m.Registry().Gather()
+	if err != nil {
+		t.Fatalf("Gather error: %v", err)
+	}
+	total := 0.0
+	for _, family := range families {
+		if family.GetName() != "rpc_failover_total" {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			total += sample.GetCounter().GetValue()
+		}
+	}
+	return total
+}
+
+func TestRPCQuorumClient_RecordsFailoverOnPrimaryFailure(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	primaryURL := primary.URL
+	primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 200, nil)
+	}))
+	defer secondary.Close()
+
+	metrics := telemetry.NewMetrics()
+	client := NewRPCQuorumClient(primaryURL, secondary.URL, newTestLogger())
+	client.SetMetrics(metrics)
+
+	if active := client.Failover(context.Background()); active != secondary.URL {
+		t.Fatalf("expected failover to secondary, got %q", active)
+	}
+	if got := failoverCount(t, metrics, telemetry.RPCFailoverTargetSecondary, telemetry.RPCFailoverReasonPrimaryUnreachable); got != 1 {
+		t.Fatalf("secondary/primary_unreachable = %v, want 1", got)
+	}
+}
+
+func TestRPCQuorumClient_RecordsFailoverOnSecondaryFailure(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 400, nil)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	secondaryURL := secondary.URL
+	secondary.Close()
+
+	metrics := telemetry.NewMetrics()
+	client := NewRPCQuorumClient(primary.URL, secondaryURL, newTestLogger())
+	client.SetMetrics(metrics)
+
+	// Start on the secondary so recovering onto the primary is a real change.
+	client.currentURL = secondaryURL
+
+	if active := client.Failover(context.Background()); active != primary.URL {
+		t.Fatalf("expected to keep primary, got %q", active)
+	}
+	if got := failoverCount(t, metrics, telemetry.RPCFailoverTargetPrimary, telemetry.RPCFailoverReasonSecondaryUnreachable); got != 1 {
+		t.Fatalf("primary/secondary_unreachable = %v, want 1", got)
+	}
+}
+
+func TestRPCQuorumClient_RecordsFailoverReasonFromLedgerLag(t *testing.T) {
+	cases := []struct {
+		name            string
+		primaryLedger   uint32
+		secondaryLedger uint32
+		startOnPrimary  bool
+		wantTarget      string
+		wantReason      string
+	}{
+		{
+			name:            "secondary lagging beyond threshold",
+			primaryLedger:   120,
+			secondaryLedger: 100,
+			startOnPrimary:  true,
+			wantTarget:      telemetry.RPCFailoverTargetSecondary,
+			wantReason:      telemetry.RPCFailoverReasonSecondaryLagging,
+		},
+		{
+			name:            "secondary behind within threshold",
+			primaryLedger:   103,
+			secondaryLedger: 100,
+			startOnPrimary:  false,
+			wantTarget:      telemetry.RPCFailoverTargetPrimary,
+			wantReason:      telemetry.RPCFailoverReasonSecondaryBehind,
+		},
+		{
+			name:            "secondary ahead",
+			primaryLedger:   100,
+			secondaryLedger: 110,
+			startOnPrimary:  true,
+			wantTarget:      telemetry.RPCFailoverTargetSecondary,
+			wantReason:      telemetry.RPCFailoverReasonSecondaryAhead,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeRPCResult(w, tc.primaryLedger, nil)
+			}))
+			defer primary.Close()
+
+			secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeRPCResult(w, tc.secondaryLedger, nil)
+			}))
+			defer secondary.Close()
+
+			metrics := telemetry.NewMetrics()
+			client := NewRPCQuorumClient(primary.URL, secondary.URL, newTestLogger())
+			client.SetMetrics(metrics)
+			if !tc.startOnPrimary {
+				client.currentURL = secondary.URL
+			}
+
+			client.Failover(context.Background())
+
+			if got := failoverCount(t, metrics, tc.wantTarget, tc.wantReason); got != 1 {
+				t.Fatalf("%s/%s = %v, want 1", tc.wantTarget, tc.wantReason, got)
+			}
+			if got := totalFailovers(t, metrics); got != 1 {
+				t.Fatalf("expected exactly 1 recorded failover, got %v", got)
+			}
+		})
+	}
+}
+
+func TestRPCQuorumClient_CountsIncidentsNotProbes(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 120, nil)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 100, nil)
+	}))
+	defer secondary.Close()
+
+	metrics := telemetry.NewMetrics()
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, newTestLogger())
+	client.SetMetrics(metrics)
+
+	// Failover runs on a polling schedule. Only the first call changes the
+	// active endpoint; the next four reaffirm the same choice and must not be
+	// counted, or "failovers in the last hour" would just measure the probe rate.
+	for i := 0; i < 5; i++ {
+		client.Failover(context.Background())
+	}
+
+	if got := totalFailovers(t, metrics); got != 1 {
+		t.Fatalf("expected 1 failover across 5 identical probes, got %v", got)
+	}
+}
+
+func TestRPCQuorumClient_CountsRepeatedFlapping(t *testing.T) {
+	var primaryLedger atomic.Uint32
+	primaryLedger.Store(120)
+
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, uint32(primaryLedger.Load()), nil)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 100, nil)
+	}))
+	defer secondary.Close()
+
+	metrics := telemetry.NewMetrics()
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, newTestLogger())
+	client.SetMetrics(metrics)
+
+	// diff = 20 (> 5) selects the secondary; diff = 3 selects the primary.
+	// Alternating between them is a genuine flap and every switch counts.
+	for i := 0; i < 3; i++ {
+		primaryLedger.Store(120)
+		client.Failover(context.Background())
+		primaryLedger.Store(103)
+		client.Failover(context.Background())
+	}
+
+	if got := totalFailovers(t, metrics); got != 6 {
+		t.Fatalf("expected 6 counted switches across 3 flap cycles, got %v", got)
+	}
+}
+
+func TestRPCQuorumClient_FailoverWithoutMetricsDoesNotPanic(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 120, nil)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 100, nil)
+	}))
+	defer secondary.Close()
+
+	// Never instrumented, and explicitly handed a nil sink: both must be inert.
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, newTestLogger())
+	if active := client.Failover(context.Background()); active != secondary.URL {
+		t.Fatalf("expected secondary, got %q", active)
+	}
+
+	client.SetMetrics(nil)
+	client.currentURL = primary.URL
+	if active := client.Failover(context.Background()); active != secondary.URL {
+		t.Fatalf("expected secondary with a nil sink, got %q", active)
+	}
+}
+
+func TestRPCQuorumClient_ConcurrentFailoverIsRaceFree(t *testing.T) {
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 120, nil)
+	}))
+	defer primary.Close()
+
+	secondary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRPCResult(w, 100, nil)
+	}))
+	defer secondary.Close()
+
+	metrics := telemetry.NewMetrics()
+	client := NewRPCQuorumClient(primary.URL, secondary.URL, newTestLogger())
+	client.SetMetrics(metrics)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				client.Failover(context.Background())
+				_ = client.URL()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Every goroutine converges on the same endpoint, so at most one switch
+	// from the initial primary can ever be counted.
+	if got := totalFailovers(t, metrics); got > 1 {
+		t.Fatalf("expected at most 1 counted failover under concurrency, got %v", got)
+	}
+	if client.URL() != secondary.URL {
+		t.Fatalf("expected the secondary to be active, got %q", client.URL())
+	}
 }

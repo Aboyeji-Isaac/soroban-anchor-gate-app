@@ -1,6 +1,7 @@
 import {
   Address,
   Contract,
+  Networks,
   StrKey,
   Transaction,
   TransactionBuilder,
@@ -214,7 +215,7 @@ export async function buildInitialTransaction(
 export async function simulateAndPrepareTransaction(
   server: rpc.Server,
   tx: Transaction
-): Promise<{ preparedTx: Transaction; simulation: rpc.Api.SimulateTransactionResponse }> {
+): Promise<{ preparedTx: Transaction; simulation: rpc.Api.SimulateTransactionSuccessResponse }> {
   const sim = await server.simulateTransaction(tx);
 
   if (rpc.Api.isSimulationError(sim)) {
@@ -322,4 +323,10 @@ export async function verifyPreimage(secret: string, commitment: Uint8Array) {
 export function buildReleaseWithPreimageCall(contract: string, id: bigint, bytes: Uint8Array) {
   if (!bytes.length) throw new Error("Empty preimage");
   return new Contract(contract).call("release_with_preimage", escrowIdValue(id), xdr.ScVal.scvBytes(bytes));
+}
+
+/** Builds the Stellar Expert explorer URL for a confirmed transaction hash. */
+export function getStellarExpertTxUrl(networkPassphrase: string, txHash: string): string {
+  const network = networkPassphrase.trim() === Networks.PUBLIC ? "public" : "testnet";
+  return `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(txHash)}`;
 }

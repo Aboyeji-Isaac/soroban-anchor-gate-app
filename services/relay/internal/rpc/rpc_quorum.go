@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/soroban-anchor-gate/relay/internal/telemetry"
 )
 
 // EventFilter represents an RPC event filter.
@@ -81,6 +83,7 @@ type RPCQuorumClient struct {
 
 	rpcClient *http.Client
 	logger    *slog.Logger
+	metrics   *telemetry.Metrics
 }
 
 // NewRPCQuorumClient creates a new RPCQuorumClient.
@@ -102,6 +105,14 @@ func (q *RPCQuorumClient) URL() string {
 	q.mu.RLock()
 	defer q.mu.RUnlock()
 	return q.currentURL
+}
+
+// SetMetrics attaches Prometheus metrics reporting. It is safe to call while
+// requests are in flight.
+func (q *RPCQuorumClient) SetMetrics(m *telemetry.Metrics) {
+	q.mu.Lock()
+	q.metrics = m
+	q.mu.Unlock()
 }
 
 // GetLatestLedger returns the latest ledger sequence from the active RPC URL.
@@ -182,38 +193,48 @@ func (q *RPCQuorumClient) Failover(ctx context.Context) string {
 	primaryLedger, err := q.doGetLatestLedger(q.primaryURL, ctx)
 	if err != nil {
 		q.logger.Warn("Primary RPC failed, failing over to secondary", "error", err)
-		q.mu.Lock()
-		q.currentURL = q.secondaryURL
-		active := q.currentURL
-		q.mu.Unlock()
-		return active
+		return q.activate(q.secondaryURL, telemetry.RPCFailoverTargetSecondary, telemetry.RPCFailoverReasonPrimaryUnreachable)
 	}
 
 	secondaryLedger, err := q.doGetLatestLedger(q.secondaryURL, ctx)
 	if err != nil {
 		q.logger.Warn("Secondary RPC failed, keeping primary", "error", err)
-		q.mu.Lock()
-		q.currentURL = q.primaryURL
-		active := q.currentURL
-		q.mu.Unlock()
-		return active
+		return q.activate(q.primaryURL, telemetry.RPCFailoverTargetPrimary, telemetry.RPCFailoverReasonSecondaryUnreachable)
 	}
 
 	diff := int(primaryLedger) - int(secondaryLedger)
 	q.logger.Info("RPC quorum probe", "primary", primaryLedger, "secondary", secondaryLedger, "diff", diff)
 
-	q.mu.Lock()
-	if diff > 5 {
+	switch {
+	case diff > 5:
 		q.logger.Warn("Secondary RPC lagging behind primary", "lag", diff, "threshold", 5)
-		q.currentURL = q.secondaryURL
-	} else if diff > 0 {
+		return q.activate(q.secondaryURL, telemetry.RPCFailoverTargetSecondary, telemetry.RPCFailoverReasonSecondaryLagging)
+	case diff > 0:
 		q.logger.Info("Secondary caught up, failing over to primary", "lag", diff)
-		q.currentURL = q.primaryURL
-	} else {
+		return q.activate(q.primaryURL, telemetry.RPCFailoverTargetPrimary, telemetry.RPCFailoverReasonSecondaryBehind)
+	default:
 		q.logger.Info("Secondary is ahead, using secondary", "lag", diff)
-		q.currentURL = q.secondaryURL
+		return q.activate(q.secondaryURL, telemetry.RPCFailoverTargetSecondary, telemetry.RPCFailoverReasonSecondaryAhead)
 	}
-	active := q.currentURL
+}
+
+// activate makes url the active RPC endpoint and returns it.
+//
+// rpc_failover_total is incremented only when the active endpoint actually
+// changes. Failover runs on a polling schedule, so counting every call would
+// turn the metric into a probe counter and make "failovers in the last hour"
+// meaningless for alerting. The gauge-free counter therefore measures
+// incidents, not checks.
+func (q *RPCQuorumClient) activate(url, target, reason string) string {
+	q.mu.Lock()
+	changed := q.currentURL != url
+	q.currentURL = url
+	metrics := q.metrics
 	q.mu.Unlock()
-	return active
+
+	if changed {
+		// Nil-safe: an uninstrumented client records nothing.
+		metrics.RecordRPCFailover(target, reason)
+	}
+	return url
 }
