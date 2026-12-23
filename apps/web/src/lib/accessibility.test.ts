@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { describe, test } from "node:test";
 import * as React from "react";
+import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { JSDOM } from "jsdom";
 import axe from "axe-core";
@@ -15,7 +16,12 @@ import { EscrowTable, type EscrowRow } from "../components/EscrowTable";
 import { DisputeSlider } from "../components/DisputeSlider";
 import { EvidenceUpload } from "../components/EvidenceUpload";
 import { EscrowWizard } from "../components/wizard/EscrowWizard";
-import { SimulationModal, explainSimulationError } from "../components/SimulationModal";
+import {
+  SimulationModal,
+  explainSimulationError,
+  type SimulationCostSummary,
+  type SimulationModalState,
+} from "../components/SimulationModal";
 import { NetworkMismatchModal } from "../components/WalletProvider";
 import { CountdownTimer } from "../components/CountdownTimer";
 import { EscrowTimeline } from "../components/EscrowTimeline";
@@ -249,5 +255,151 @@ describe("WCAG 2.1 AA ARIA markup & axe-core verification", () => {
       )
     );
     await runAxeAudit(html, "Modals and widgets");
+  });
+});
+
+describe("SimulationModal focus restoration and Escape handling", () => {
+  test("restores keyboard focus to trigger button on Escape and Cancel close", async () => {
+    const dom = new JSDOM('<!DOCTYPE html><html lang="en"><body><div id="root"></div></body></html>');
+    const { window } = dom;
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const prevActEnv = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT;
+
+    Object.assign(globalThis, {
+      window,
+      document: window.document,
+      IS_REACT_ACT_ENVIRONMENT: true,
+    });
+
+    const mountNode = window.document.getElementById("root");
+    assert.ok(mountNode);
+    const root = createRoot(mountNode);
+
+    const readySummary: SimulationCostSummary = {
+      cpuInstructions: 120_000,
+      diskReadBytes: 1_024,
+      writeBytes: 512,
+      memoryFootprintBytes: 1_536,
+      readOnlyEntries: 1,
+      readWriteEntries: 1,
+      resourceFeeStroops: 5_000n,
+      inclusionFeeStroops: 100n,
+      totalFeeStroops: 5_100n,
+      totalFeeXlm: "0.0005100",
+      requiresRestore: false,
+    };
+
+    function ModalHarness() {
+      const [open, setOpen] = React.useState(false);
+      const [phase, setPhase] = React.useState<"simulating" | "ready">("simulating");
+
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(
+          "button",
+          {
+            id: "trigger-btn",
+            type: "button",
+            onClick: () => {
+              setPhase("simulating");
+              setOpen(true);
+            },
+          },
+          "Trigger"
+        ),
+        React.createElement(
+          "button",
+          {
+            id: "advance-btn",
+            type: "button",
+            onClick: () => setPhase("ready"),
+          },
+          "Ready"
+        ),
+        React.createElement(SimulationModal, {
+          open,
+          state: (phase === "ready" ? { phase: "ready", summary: readySummary } : { phase: "simulating" }) satisfies SimulationModalState,
+          actionLabel: "release",
+          onConfirm: () => setOpen(false),
+          onCancel: () => setOpen(false),
+        })
+      );
+    }
+
+    try {
+      await React.act(async () => {
+        root.render(React.createElement(ModalHarness));
+      });
+
+      const trigger = window.document.getElementById("trigger-btn") as HTMLButtonElement | null;
+      const advance = window.document.getElementById("advance-btn") as HTMLButtonElement | null;
+      assert.ok(trigger);
+      assert.ok(advance);
+
+      // 1. Focus trigger, open modal via trigger, transition phase, then close via Escape.
+      await React.act(async () => {
+        trigger.focus();
+      });
+      assert.strictEqual(window.document.activeElement, trigger);
+
+      await React.act(async () => {
+        trigger.click();
+      });
+      const dialogOnOpen = window.document.querySelector('[role="dialog"]');
+      assert.ok(dialogOnOpen, "expected modal dialog to open");
+      assert.ok(dialogOnOpen.contains(window.document.activeElement), "expected focus inside dialog while simulating");
+
+      // Phase transition while open must not overwrite the original trigger reference.
+      await React.act(async () => {
+        advance.click();
+      });
+      assert.ok(dialogOnOpen.contains(window.document.activeElement), "expected focus inside dialog when ready");
+
+      await React.act(async () => {
+        window.document.dispatchEvent(
+          new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+        );
+      });
+      assert.strictEqual(window.document.querySelector('[role="dialog"]'), null);
+      assert.strictEqual(
+        window.document.activeElement,
+        trigger,
+        "expected focus to return to trigger button after Escape"
+      );
+
+      // 2. Re-open modal and close via Cancel button; focus must still restore to trigger.
+      await React.act(async () => {
+        trigger.focus();
+        trigger.click();
+      });
+      const dialogReopened = window.document.querySelector('[role="dialog"]');
+      assert.ok(dialogReopened);
+      const cancelBtn = Array.from(dialogReopened.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Cancel")
+      );
+      assert.ok(cancelBtn, "expected Cancel button inside dialog");
+
+      await React.act(async () => {
+        cancelBtn.click();
+      });
+      assert.strictEqual(window.document.querySelector('[role="dialog"]'), null);
+      assert.strictEqual(
+        window.document.activeElement,
+        trigger,
+        "expected focus to return to trigger button after Cancel click"
+      );
+    } finally {
+      await React.act(async () => {
+        root.unmount();
+      });
+      Object.assign(globalThis, {
+        window: prevWindow,
+        document: prevDocument,
+        IS_REACT_ACT_ENVIRONMENT: prevActEnv,
+      });
+      dom.window.close();
+    }
   });
 });
